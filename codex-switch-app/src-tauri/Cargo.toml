@@ -1,6 +1,6 @@
 [package]
 name = "codex-switch-app"
-version = "1.8.1"
+version = "1.8.2"
 description = "Lightweight Codex profile switcher"
 authors = ["Codex Switch"]
 edition = "2021"
@@ -23,6 +23,7 @@ chrono = "0.4"
 dirs = "6"
 base64 = "0.22"
 toml = "0.9"
+quick-xml = { version = "0.41", features = ["serialize"] }
 
 [target.'cfg(windows)'.dependencies]
 webview2-com = "0.38.2"

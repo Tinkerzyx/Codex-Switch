@@ -33,11 +33,11 @@ var statusIdleDelayMs = 5 * 1000;
 var fiveHourStatusText = null;
 var fiveHourStatusRestoreTimer = null;
 var fiveHourConfirmedProfiles = new Set();
-var latestTiboPost = {
-  text: "Bullish",
-  url: "https://x.com/thsottiaux/status/2094939684015317363",
-  createdAt: "Sep 2, 2026 · 12:05 AM UTC"
-};
+var latestTiboPost = null;
+var tiboPostState = "loading";
+var tiboRefreshPromise = null;
+var tiboLastAttemptAt = 0;
+var tiboResumeListenersStarted = false;
 var tiboRefreshTimer = null;
 var tiboRefreshIntervalMs = 5 * 60 * 1000;
 var tiboTickerCharactersPerSecond = 5;
@@ -698,7 +698,8 @@ function formatTiboPostTime(value) {
   function pad(number) {
     return String(number).padStart(2, "0");
   }
-  return pad(date.getMonth() + 1) + "-" + pad(date.getDate()) + " " + pad(date.getHours()) + ":" + pad(date.getMinutes());
+  var year = date.getFullYear() === new Date(Date.now()).getFullYear() ? "" : date.getFullYear() + "-";
+  return year + pad(date.getMonth() + 1) + "-" + pad(date.getDate()) + " " + pad(date.getHours()) + ":" + pad(date.getMinutes());
 }
 
 function getTiboTickerDuration(text) {
@@ -710,7 +711,13 @@ function getTiboTickerDuration(text) {
 function renderTiboPost(post) {
   var timestamp = formatTiboPostTime(post.createdAt);
   var bodyText = post.text + (timestamp ? "（" + timestamp + "）" : "");
-  renderStatusTicker("Tibo：", bodyText);
+  var label = "Tibo：";
+  if (tiboPostState === "cached" || tiboPostState === "loading") {
+    label = currentLanguage === "zh-cn" ? "Tibo（缓存）：" : "Tibo (cached): ";
+  } else if (tiboPostState === "outdated") {
+    label = currentLanguage === "zh-cn" ? "Tibo（较早消息）：" : "Tibo (older post): ";
+  }
+  renderStatusTicker(label, bodyText);
 }
 
 function renderStatusTicker(labelText, bodyText) {
@@ -750,7 +757,13 @@ function renderStatusTicker(labelText, bodyText) {
 
 function showLatestTiboPost() {
   if (fiveHourStatusText !== null) return;
-  if (!showTiboPost || !latestTiboPost || !latestTiboPost.text) return;
+  if (!showTiboPost) return;
+  if (!latestTiboPost || !latestTiboPost.text) {
+    renderStatusTicker("Tibo：", tiboPostState === "unavailable"
+      ? (currentLanguage === "zh-cn" ? "暂时无法获取最新消息，稍后自动重试" : "Latest post unavailable; retrying automatically")
+      : (currentLanguage === "zh-cn" ? "正在获取最新消息…" : "Loading latest post…"));
+    return;
+  }
   renderTiboPost(latestTiboPost);
 }
 
@@ -776,7 +789,10 @@ function scheduleTiboPostRestore() {
 function loadCachedTiboPost() {
   try {
     var cached = JSON.parse(window.localStorage.getItem(latestTiboPostStorageKey) || "null");
-    if (cached && cached.text) latestTiboPost = cached;
+    if (cached && cached.text) {
+      latestTiboPost = cached;
+      tiboPostState = "cached";
+    }
   } catch (error) {
     console.warn("load cached Tibo post failed", error);
   }
@@ -826,21 +842,39 @@ function startResetHistoryIndicator() {
 }
 
 function refreshLatestTiboPost() {
+  if (tiboRefreshPromise) return tiboRefreshPromise;
   var invoke = getTauriInvoke();
   if (!invoke) return Promise.resolve();
-  return invoke("get_tibo_timeline").then(function (timeline) {
+  tiboLastAttemptAt = Date.now();
+  tiboRefreshPromise = Promise.resolve().then(function () {
+    return invoke("get_tibo_timeline");
+  }).then(function (timeline) {
     updateResetIndicatorFromTimeline(timeline);
     var post = timeline && timeline.latestPost;
     if (!post || !post.text) {
+      throw new Error("Timeline returned no post");
+    }
+    var previousId = latestTiboPost && String(latestTiboPost.url || "").match(/\/status\/(\d+)$/);
+    var nextId = String(post.url || "").match(/\/status\/(\d+)$/);
+    if (previousId && nextId && (previousId[1].length > nextId[1].length ||
+        (previousId[1].length === nextId[1].length && previousId[1] > nextId[1]))) {
+      tiboPostState = "cached";
+      showLatestTiboPostIfIdle();
       return;
     }
     latestTiboPost = post;
+    tiboPostState = timeline.stale ? "outdated" : "current";
     saveCachedTiboPost(post);
     showLatestTiboPostIfIdle();
   }).catch(function (error) {
     refreshResetIndicator();
+    tiboPostState = latestTiboPost ? "cached" : "unavailable";
+    showLatestTiboPostIfIdle();
     console.warn("get_tibo_timeline failed; keeping cached post and unexpired reset signal", error);
+  }).finally(function () {
+    tiboRefreshPromise = null;
   });
+  return tiboRefreshPromise;
 }
 
 function startTiboPostTicker() {
@@ -850,6 +884,17 @@ function startTiboPostTicker() {
   refreshLatestTiboPost();
   if (tiboRefreshTimer) window.clearInterval(tiboRefreshTimer);
   tiboRefreshTimer = window.setInterval(refreshLatestTiboPost, tiboRefreshIntervalMs);
+  if (!tiboResumeListenersStarted) {
+    tiboResumeListenersStarted = true;
+    window.addEventListener("online", refreshLatestTiboPost);
+    if (typeof document !== "undefined" && document.addEventListener) {
+      document.addEventListener("visibilitychange", function () {
+        if (document.visibilityState === "visible" && Date.now() - tiboLastAttemptAt >= 60000) {
+          refreshLatestTiboPost();
+        }
+      });
+    }
+  }
 }
 
 function setTiboPostVisibility(enabled) {

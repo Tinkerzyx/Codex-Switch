@@ -132,6 +132,9 @@ struct SocialPost {
 struct TiboTimeline {
     latest_post: SocialPost,
     reset_post_at: Option<i64>,
+    checked_at: i64,
+    source: Option<String>,
+    stale: bool,
 }
 
 fn social_post_timestamp(post: &SocialPost) -> Option<i64> {
@@ -166,9 +169,14 @@ fn summarize_tibo_timeline(posts: Vec<SocialPost>, now: i64) -> Result<TiboTimel
                 .unwrap_or_default()
         })
         .ok_or_else(|| "No public post was found in Tibo's timeline.".to_string())?;
+    let stale = social_post_timestamp(&latest_post)
+        .is_none_or(|time| time < now - services::tibo::STALE_AFTER_SECONDS);
     Ok(TiboTimeline {
         latest_post,
         reset_post_at,
+        checked_at: now,
+        source: None,
+        stale,
     })
 }
 
@@ -3955,6 +3963,13 @@ fn collect_social_posts(value: &Value, posts: &mut Vec<SocialPost>) {
             .or_else(|| object.get("id"))
             .and_then(Value::as_str);
         if let (Some(text), Some(id)) = (text, id) {
+            let author = value
+                .pointer("/user/screen_name")
+                .or_else(|| value.pointer("/core/user_results/result/legacy/screen_name"))
+                .and_then(Value::as_str);
+            if author.is_some_and(|author| !author.eq_ignore_ascii_case("thsottiaux")) {
+                return;
+            }
             posts.push(SocialPost {
                 text,
                 url: format!("https://x.com/thsottiaux/status/{id}"),
@@ -3965,7 +3980,16 @@ fn collect_social_posts(value: &Value, posts: &mut Vec<SocialPost>) {
                     .map(str::to_string),
             });
         }
-        for child in object.values() {
+        for (key, child) in object {
+            if matches!(
+                key.as_str(),
+                "quoted_status"
+                    | "retweeted_status"
+                    | "quoted_status_result"
+                    | "retweeted_status_result"
+            ) {
+                continue;
+            }
             collect_social_posts(child, posts);
         }
     } else if let Value::Array(items) = value {
@@ -4012,22 +4036,40 @@ fn html_to_plain_text(html: &str) -> String {
     let mut in_tag = false;
     for character in html.chars() {
         match character {
-            '<' => in_tag = true,
+            '<' => {
+                in_tag = true;
+                plain.push(' ');
+            }
             '>' => in_tag = false,
             _ if !in_tag => plain.push(character),
             _ => {}
         }
     }
-    plain
-        .replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&nbsp;", " ")
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
+    let mut decoded = String::new();
+    let mut rest = plain.as_str();
+    while let Some(start) = rest.find('&') {
+        decoded.push_str(&rest[..start]);
+        let entity = rest[start..]
+            .find(';')
+            .filter(|end| *end <= 12)
+            .map(|end| &rest[start..start + end + 1]);
+        if let Some(entity) = entity {
+            if entity == "&nbsp;" {
+                decoded.push(' ');
+                rest = &rest[start + entity.len()..];
+                continue;
+            }
+            if let Ok(value) = quick_xml::escape::unescape(entity) {
+                decoded.push_str(&value);
+                rest = &rest[start + entity.len()..];
+                continue;
+            }
+        }
+        decoded.push('&');
+        rest = &rest[start + 1..];
+    }
+    decoded.push_str(rest);
+    decoded.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn parse_tibo_nitter_posts(html: &str) -> Result<Vec<SocialPost>, String> {
@@ -4130,85 +4172,7 @@ fn nitter_next_page(html: &str) -> Option<tauri::Url> {
 }
 
 fn fetch_tibo_timeline() -> Result<TiboTimeline, String> {
-    let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(12))
-        .build()
-        .map_err(|error| format!("Could not prepare X timeline request: {error}"))?;
-    let mut failures = Vec::new();
-    match client
-        .get(TIBO_NITTER_URL)
-        .header(
-            reqwest::header::USER_AGENT,
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/140.0 Safari/537.36",
-        )
-        .header(reqwest::header::ACCEPT_LANGUAGE, "en-US,en;q=0.9")
-        .send()
-    {
-        Ok(response) if response.status().is_success() => match response.text() {
-            Ok(html) => match parse_tibo_nitter_posts(&html) {
-                Ok(mut posts) => {
-                    let now = Utc::now().timestamp();
-                    let mut page = html;
-                    let mut visited = Vec::new();
-                    // Continue through history until the page reaches the 24-hour boundary.
-                    for _ in 0..10 {
-                        if parse_tibo_nitter_posts_impl(&page, true).is_ok_and(|regular| regular.iter().filter_map(social_post_timestamp).any(|timestamp| timestamp <= now - 86400)) { break; }
-                        let Some(next) = nitter_next_page(&page) else { break; };
-                        if visited.contains(&next) { break; }
-                        visited.push(next.clone());
-                        let next_page = client.get(next)
-                            .header(reqwest::header::USER_AGENT, "Mozilla/5.0")
-                            .send().and_then(|response| response.error_for_status()).and_then(|response| response.text());
-                        match next_page {
-                            Ok(html) => match parse_tibo_nitter_posts(&html) {
-                                Ok(older) => { posts.extend(older); page = html; }
-                                Err(_) => break,
-                            },
-                            Err(_) => break,
-                        }
-                    }
-                    return summarize_tibo_timeline(posts, now);
-                },
-                Err(error) => failures.push(error),
-            },
-            Err(error) => failures.push(error.to_string()),
-        },
-        Ok(response) => failures.push(format!("mirror HTTP {}", response.status())),
-        Err(error) => failures.push(error.to_string()),
-    }
-    for url in TIBO_TIMELINE_URLS {
-        let response = match client
-            .get(url)
-            .header(
-                reqwest::header::USER_AGENT,
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/140.0 Safari/537.36",
-            )
-            .header(reqwest::header::ACCEPT_LANGUAGE, "en-US,en;q=0.9")
-            .send()
-        {
-            Ok(response) => response,
-            Err(error) => {
-                failures.push(error.to_string());
-                continue;
-            }
-        };
-        let status = response.status();
-        if !status.is_success() {
-            failures.push(format!("HTTP {status}"));
-            continue;
-        }
-        match response.text() {
-            Ok(html) => match parse_tibo_posts(&html) {
-                Ok(posts) => return summarize_tibo_timeline(posts, Utc::now().timestamp()),
-                Err(error) => failures.push(error),
-            },
-            Err(error) => failures.push(error.to_string()),
-        }
-    }
-    Err(format!(
-        "Could not load Tibo's X timeline: {}",
-        failures.join("; ")
-    ))
+    services::tibo::fetch()
 }
 
 #[tauri::command]
@@ -5909,6 +5873,12 @@ mod tests {
             .latest_post;
         assert!(!post.text.is_empty());
         assert!(post.url.starts_with("https://x.com/thsottiaux/status/"));
+        assert!(
+            social_post_timestamp(&post).is_some_and(
+                |time| time >= Utc::now().timestamp() - services::tibo::STALE_AFTER_SECONDS
+            ),
+            "live feed must not silently pass with a year-old snapshot"
+        );
         eprintln!("{} | {}", post.url, post.text);
     }
 }

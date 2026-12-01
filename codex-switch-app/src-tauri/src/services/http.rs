@@ -3,6 +3,12 @@ use serde_json::{json, Value};
 use std::time::Duration;
 
 pub(crate) fn client() -> Result<Client, String> {
+    client_builder()?
+        .build()
+        .map_err(|e| format!("Unable to initialize HTTP: {e}"))
+}
+
+pub(crate) fn client_builder() -> Result<reqwest::blocking::ClientBuilder, String> {
     let mut builder = Client::builder()
         .timeout(Duration::from_secs(30))
         .user_agent(format!("Codex-Switch/{}", env!("CARGO_PKG_VERSION")));
@@ -23,9 +29,7 @@ pub(crate) fn client() -> Result<Client, String> {
             builder = builder.proxy(reqwest::Proxy::all(proxy).map_err(|e| e.to_string())?);
         }
     }
-    builder
-        .build()
-        .map_err(|e| format!("Unable to initialize HTTP: {e}"))
+    Ok(builder)
 }
 
 pub(crate) fn usage(access_token: &str, account_id: Option<&str>) -> Result<Value, String> {

@@ -10,6 +10,7 @@ function setup(result, error, saved = '') {
  const indicator = { addEventListener(name, fn) { handlers[name] = fn; }, setPointerCapture() {} };
  let next = 0;
  const ctx = { showTiboPost: false, latestTiboPost: null, tiboRefreshTimer: null, tiboRefreshIntervalMs: 300000, statusIdleTimer: null,
+  tiboRefreshPromise: null, tiboLastAttemptAt: 0, tiboResumeListenersStarted: false,
   resetPostAt: 0, resetPostStorageKey: 'reset', codexResetStatus: 'unknown', Date: { now: () => now * 1000 },
   renderCodexResetStatus(s) { states.push(s); ctx.codexResetStatus=s; }, getTauriInvoke: () => command => { calls.push(command); return error ? Promise.reject(error) : Promise.resolve(result); },
   saveCachedTiboPost() {}, showLatestTiboPostIfIdle() {}, loadCachedTiboPost() {}, renderOperationStatus() {}, t: x => x,
