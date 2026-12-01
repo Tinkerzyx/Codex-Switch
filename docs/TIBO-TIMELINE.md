@@ -19,3 +19,15 @@
 $env:CODEX_SWITCH_DATA_DIR = '<disposable-test-directory>'
 cargo test --locked --lib latest_tibo_post_live_fetch --manifest-path codex-switch-app/src-tauri/Cargo.toml -- --ignored --nocapture
 ```
+
+## macOS 合并前验证（2026-12-01，太平洋时间）
+
+核对 PR #5 的源码提交 `4e4c382966e400654e43152bfa83a9d56f9569f2`：
+
+- `npm ci` 成功；前端与发布脚本 43 个测试通过。
+- 使用临时 CODEX_HOME 与 CODEX_SWITCH_DATA_DIR 执行 Rust 单元测试：33 个通过，1 个真实联网测试默认忽略；显式运行该联网测试通过。
+- 本机真实联网取得 `2127647342405054646`，发布时间 2026-12-01 06:13:50 UTC。此项验证公开来源本次能返回近期消息，不保证公共镜像与 X 实时完全一致。
+- [三平台 CI](https://github.com/Tinkerzyx/Codex-Switch/actions/runs/46740610704) 全部成功，包含 Windows NSIS、macOS ARM64 和 Intel 安装产物。
+- 安装上述 CI 的 ARM64 1.8.2 产物，签名完整性校验通过；其测试合并提交 `97cc0c02a0eb9201b05707423ae8ea3ecda89366` 的源码 tree 与本地被测提交一致。复用该构建，没有再次编译或改变版本。
+- 替换应用前备份原应用与 Profile 数据，逐文件 SHA-256 核对 Profile 数据未变；安装后的版本为 1.8.2，应用进程已启动。
+- 原生界面控制工具多次超时，尚未完成安装后资讯栏的界面验收；不能将启动进程或 Rust 联网测试视为界面验收通过。此次未重新切换真实账号。
