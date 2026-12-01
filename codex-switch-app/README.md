@@ -61,6 +61,8 @@ Keep both platforms on `main` and use short-lived `codex/...` branches. Shared c
 
 ## Data compatibility
 
+Tibo's ticker compares public RSS sources, preserves explicitly labelled cached posts on failure, and retries after reconnect/resume. The same retrieval code runs on Windows and macOS. See [timeline retrieval and diagnostics](../docs/TIBO-TIMELINE.md) for source validation, stale-content handling and the live smoke test.
+
 Codex files use `CODEX_HOME` when set, otherwise the user's `~/.codex`. Valid JSON credentials and optional valid TOML config replace minimum file-size thresholds. Content hashes detect same-size credential changes while waiting for a stable login. Metadata without `schemaVersion` remains compatible as schema 1; newer unknown schemas are rejected. Windows path matching keeps case-insensitive behavior; macOS preserves case and separators.
 
 File-based profiles support `cli_auth_credentials_store = "file"` (including the default when absent). Explicit `keyring`, `auto`, and `ephemeral` modes are detected and rejected before switching. The app does not change the credential-store setting. Native Keychain integration is a later compatibility milestone.
