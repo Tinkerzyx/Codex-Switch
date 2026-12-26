@@ -12,6 +12,40 @@ pub(super) fn data_dir() -> PathBuf {
     home_dir().join("Documents/CodexSwitch")
 }
 
+/// Accessory apps must unhide/activate NSApplication as well as ordering NSWindow.
+/// Call only on the AppKit main thread; keep the Accessory policy (no Dock icon).
+pub(crate) fn reveal_main_window(window: &tauri::WebviewWindow) -> Result<(), String> {
+    use objc2::{class, msg_send, sel, runtime::AnyObject};
+    let pointer = window.ns_window().map_err(|error| error.to_string())?;
+    unsafe {
+        let native = &*(pointer as *mut AnyObject);
+        let application: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+        let _: () = msg_send![native, setHidesOnDeactivate: false];
+        let _: () = msg_send![application, unhideWithoutActivation];
+        // Bring the existing window to the user's current Space instead of leaving
+        // it on another desktop. Preserve unrelated collection behavior flags.
+        let behavior: usize = msg_send![native, collectionBehavior];
+        let _: () = msg_send![native, setCollectionBehavior: (behavior & !1) | (1 << 1)];
+        let _: () = msg_send![native, deminiaturize: std::ptr::null::<AnyObject>()];
+        let _: () = msg_send![application, activateIgnoringOtherApps: true];
+        let _: () = msg_send![native, makeKeyAndOrderFront: std::ptr::null::<AnyObject>()];
+        let _: () = msg_send![native, orderFrontRegardless];
+        // Newer macOS activation is asynchronous. Request activation after the
+        // window is ordered, using the current API where the OS supports it.
+        let modern_activation: bool = msg_send![application, respondsToSelector: sel!(activate)];
+        if modern_activation {
+            let _: () = msg_send![application, activate];
+        }
+        let visible: bool = msg_send![native, isVisible];
+        let active_space: bool = msg_send![native, isOnActiveSpace];
+        let hidden: bool = msg_send![application, isHidden];
+        let active: bool = msg_send![application, isActive];
+        let alpha: f64 = msg_send![native, alphaValue];
+        crate::append_diagnostic_log(&format!("main reveal visible={visible} activeSpace={active_space} appHidden={hidden} appActive={active} alpha={alpha} modernActivation={modern_activation}"));
+    }
+    Ok(())
+}
+
 pub(super) fn find_app() -> Option<AppTarget> {
     let candidates =
         if let Some(explicit) = env::var_os("CODEX_SWITCH_APP_PATH").filter(|v| !v.is_empty()) {

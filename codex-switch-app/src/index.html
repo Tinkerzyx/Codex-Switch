@@ -65,7 +65,7 @@
         </footer>
       </section>
 
-      <aside class="side-panel" id="sidePanel" aria-hidden="true">
+      <aside class="side-panel" id="sidePanel" aria-hidden="true" inert>
         <div class="side-header">
           <div class="side-title-row">
             <h2 id="sideTitle">Config</h2>
@@ -101,6 +101,10 @@
         <section class="confirm-dialog" role="dialog" aria-modal="true" aria-labelledby="confirmTitle">
           <h2 id="confirmTitle">Start New Profile</h2>
           <p id="confirmMessage">Current auth/config will be backed up, then ChatGPT/Codex will restart for login.</p>
+          <label id="defaultBrowserOption" hidden>
+            <input id="defaultBrowserLogin" type="checkbox" />
+            <span id="defaultBrowserLabel"></span>
+          </label>
           <input class="confirm-input" id="confirmInput" type="text" autocomplete="off" hidden />
           <div class="confirm-choice" id="confirmChoice" hidden>
             <button data-confirm-choice="weekly">Weekly</button>

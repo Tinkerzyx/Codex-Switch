@@ -25,6 +25,8 @@ use tauri::{
     Emitter, LogicalSize, Manager, PhysicalPosition, State, WebviewUrl, WebviewWindowBuilder,
 };
 use uuid::Uuid;
+#[cfg(not(target_os = "macos"))]
+use tauri_plugin_notification::NotificationExt;
 
 mod cloudbase;
 mod commands;
@@ -74,6 +76,7 @@ struct RuntimeState {
 
 #[derive(Default)]
 struct ManagedLoginRuntime {
+    default_browser: bool,
     run_id: Option<String>,
     login_id: Option<String>,
     process_id: Option<u32>,
@@ -87,6 +90,7 @@ struct ManagedLoginRuntime {
     preparing_current: bool,
     rollback_started: bool,
     profile_saved: bool,
+    saving_profile: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -265,9 +269,12 @@ struct DeliverySyncResult {
 }
 
 #[derive(Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
 struct TrayProfile {
     name: String,
     active: bool,
+    #[serde(default)]
+    primary_left: Option<f64>,
 }
 
 #[derive(Serialize, Clone)]
@@ -1149,6 +1156,85 @@ fn validate_auth_account(auth: &Value, expected: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn read_auth_value(path: &Path) -> Option<Value> {
+    let raw = fs::read_to_string(path).ok()?;
+    serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok()
+}
+
+fn auth_user_identity(auth: &Value) -> Option<String> {
+    for field in ["access_token", "id_token"] {
+        let token = auth["tokens"][field].as_str().unwrap_or_default();
+        if let Some(payload) = decode_jwt_payload(token) {
+            if let Some(user) = payload["https://api.openai.com/auth"]["chatgpt_user_id"].as_str() {
+                return (!user.trim().is_empty()).then(|| user.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn auth_identities_match(actual: &Value, expected: &Value) -> bool {
+    let Some(account) = session_from_auth_value(expected).account_id else {
+        return match (
+            actual["OPENAI_API_KEY"].as_str(),
+            expected["OPENAI_API_KEY"].as_str(),
+        ) {
+            (Some(actual_key), Some(expected_key)) => {
+                !expected_key.is_empty()
+                    && actual_key == expected_key
+                    && session_from_auth_value(actual).account_id.is_none()
+            }
+            _ => false,
+        };
+    };
+    if validate_auth_account(actual, &account).is_err()
+        || validate_auth_account(expected, &account).is_err()
+    {
+        return false;
+    }
+    match (auth_user_identity(actual), auth_user_identity(expected)) {
+        (Some(actual_user), Some(expected_user)) => actual_user == expected_user,
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+fn resolve_active_profile<'a>(
+    hint: Option<&str>,
+    actual: &Value,
+    profiles: impl IntoIterator<Item = (&'a str, &'a Value)>,
+) -> Option<String> {
+    let mut matches: Vec<String> = profiles
+        .into_iter()
+        .filter(|(_, auth)| auth_identities_match(actual, auth))
+        .map(|(name, _)| name.to_owned())
+        .collect();
+    if let Some(hint) = hint.filter(|hint| matches.iter().any(|name| name == hint)) {
+        return Some(hint.to_owned());
+    }
+    (matches.len() == 1).then(|| matches.remove(0))
+}
+
+fn actual_active_profile(db: &Db) -> Option<String> {
+    let actual = read_auth_value(&current_file(AUTH_FILE))?;
+    active_for_auth(db, &actual)
+}
+
+fn active_for_auth(db: &Db, actual: &Value) -> Option<String> {
+    let profiles: Vec<(&str, Value)> = db
+        .profiles
+        .keys()
+        .filter_map(|name| {
+            read_auth_value(&profile_path(name).join(AUTH_FILE)).map(|auth| (name.as_str(), auth))
+        })
+        .collect();
+    resolve_active_profile(
+        db.active.as_deref(),
+        actual,
+        profiles.iter().map(|(name, auth)| (*name, auth)),
+    )
+}
+
 fn project_renderer_owner(auth_path: &Path) -> Result<String, String> {
     let raw = fs::read_to_string(auth_path).map_err(|error| error.to_string())?;
     let auth: Value = serde_json::from_str(raw.trim_start_matches('\u{feff}'))
@@ -1182,6 +1268,9 @@ fn copy_matching_auth(source: &Path, destination: &Path, expected: &str) -> Resu
     let stored: Value = serde_json::from_str(raw.trim_start_matches('\u{feff}'))
         .map_err(|error| error.to_string())?;
     validate_auth_account(&stored, expected)?;
+    if !auth_identities_match(&auth, &stored) {
+        return Err("Refused to copy credentials between different users.".into());
+    }
     replace_json_file(destination, &auth)
 }
 
@@ -1817,7 +1906,19 @@ fn refresh_profile_subscription(profile_name: &str) -> Result<Option<String>, St
     let raw = fs::read_to_string(&auth_path).map_err(|error| error.to_string())?;
     let mut auth: Value = serde_json::from_str(raw.trim_start_matches('\u{feff}'))
         .map_err(|error| format!("Failed to parse {}: {error}", auth_path.display()))?;
-    let previous_session = session_from_auth(&auth_path);
+    let previous_auth = auth.clone();
+    let current_path = current_file(AUTH_FILE);
+    let current_before = read_auth_value(&current_path);
+    let db = load_db()?;
+    let is_active = current_before.as_ref().is_some_and(|current| {
+        usage_matches_profile(current, &previous_auth, profile_name, || {
+            active_for_auth(&db, current)
+        })
+    });
+    if let Some(current) = current_before.as_ref().filter(|_| is_active) {
+        auth = current.clone();
+    }
+    let previous_session = session_from_auth_value(&previous_auth);
     let refresh_token = auth
         .get("tokens")
         .and_then(|tokens| tokens.get("refresh_token"))
@@ -1876,17 +1977,19 @@ fn refresh_profile_subscription(profile_name: &str) -> Result<Option<String>, St
         .as_deref()
         .ok_or("Cannot refresh a profile with no account identity.")?;
     validate_auth_account(&auth, expected)?;
+    if !auth_identities_match(&auth, &previous_auth)
+        || read_auth_value(&auth_path).as_ref() != Some(&previous_auth)
+    {
+        return Err("Profile changed during subscription refresh.".into());
+    }
     replace_json_file(&auth_path, &auth)?;
-
-    let db = load_db()?;
-    if db.active.as_deref() == Some(profile_name) {
-        let current_path = current_file(AUTH_FILE);
-        let current_session = session_from_auth(&current_path);
-        if previous_session.account_id.is_some()
-            && current_session.account_id == previous_session.account_id
-        {
-            replace_json_file(&current_path, &auth)?;
-        }
+    if is_active
+        && current_before.as_ref().is_some_and(|current| {
+            auth_identities_match(current, &auth)
+                && read_auth_value(&current_path).as_ref() == Some(current)
+        })
+    {
+        replace_json_file(&current_path, &auth)?;
     }
 
     Ok(session_from_auth(&auth_path).subscription_active_until)
@@ -1938,6 +2041,39 @@ fn refresh_profile_subscription_if_due(app: &tauri::AppHandle, profile_name: &st
     }
 }
 
+fn usage_matches_profile(
+    actual: &Value,
+    stored: &Value,
+    name: &str,
+    resolve: impl FnOnce() -> Option<String>,
+) -> bool {
+    can_use_desktop_auth(actual, stored) && resolve().as_deref() == Some(name)
+}
+
+fn can_use_desktop_auth(actual: &Value, stored: &Value) -> bool {
+    auth_identities_match(actual, stored)
+        && (auth_user_identity(actual).is_some() || actual == stored)
+}
+
+fn sync_usage_auth(
+    current: &Path,
+    profile: &Path,
+    actual: &Value,
+    stored: &Value,
+) -> Result<(), String> {
+    if actual == stored {
+        return Ok(());
+    }
+    if auth_user_identity(actual).is_none()
+        || !auth_identities_match(actual, stored)
+        || read_auth_value(current).as_ref() != Some(actual)
+        || read_auth_value(profile).as_ref() != Some(stored)
+    {
+        return Err("Credentials changed during usage query.".into());
+    }
+    replace_json_file(profile, actual)
+}
+
 fn usage_for_profile(app: &tauri::AppHandle, profile_name: &str) -> Result<ProfileUsage, String> {
     refresh_profile_subscription_if_due(app, profile_name);
     let stored_auth_path = profile_path(profile_name).join(AUTH_FILE);
@@ -1946,18 +2082,14 @@ fn usage_for_profile(app: &tauri::AppHandle, profile_name: &str) -> Result<Profi
         .as_ref()
         .and_then(|value| value.profiles.get(profile_name).cloned());
     let current_auth_path = current_file(AUTH_FILE);
-    let stored_session = session_from_auth(&stored_auth_path);
-    let use_current_auth = db.as_ref().and_then(|value| value.active.as_deref())
-        == Some(profile_name)
-        && current_auth_path.exists()
-        && stored_session.account_id.is_some()
-        && session_from_auth(&current_auth_path).account_id == stored_session.account_id;
-    let auth_path = if use_current_auth {
-        &current_auth_path
-    } else {
-        &stored_auth_path
-    };
-    let session = session_from_auth(&auth_path);
+    let stored = read_auth_value(&stored_auth_path).ok_or("Cannot read profile auth.json.")?;
+    // Query the same snapshot that resolved the active profile, even if Codex switches.
+    let desktop = read_auth_value(&current_auth_path).filter(|actual| {
+        usage_matches_profile(actual, &stored, profile_name, || {
+            db.as_ref().and_then(|db| active_for_auth(db, actual))
+        })
+    });
+    let session = session_from_auth_value(desktop.as_ref().unwrap_or(&stored));
     let expires_at = meta
         .as_ref()
         .and_then(|item| item.subscription_active_until.clone())
@@ -1976,14 +2108,12 @@ fn usage_for_profile(app: &tauri::AppHandle, profile_name: &str) -> Result<Profi
         }
     };
 
-    if use_current_auth {
-        if let Some(expected) = stored_session.account_id.as_deref() {
-            if let Err(error) = copy_matching_auth(&current_auth_path, &stored_auth_path, expected)
-            {
-                append_diagnostic_log(&format!(
-                    "usage auth sync blocked profile={profile_name}: {error}"
-                ));
-            }
+    if let Some(actual) = desktop.as_ref() {
+        if let Err(error) = sync_usage_auth(&current_auth_path, &stored_auth_path, actual, &stored)
+        {
+            append_diagnostic_log(&format!(
+                "usage auth sync blocked profile={profile_name}: {error}"
+            ));
         }
     }
 
@@ -2293,7 +2423,9 @@ fn run_isolated_five_hour_probe(
     expected_account_id: &str,
     trace: &FiveHourTrace,
 ) -> Result<String, String> {
-    let account_hash = format!("{:x}", Sha256::digest(expected_account_id.as_bytes()));
+    let owner = project_renderer_owner(&profile_path(profile_name).join(AUTH_FILE))
+        .unwrap_or_else(|_| format!("{expected_account_id}:{profile_name}"));
+    let account_hash = format!("{:x}", Sha256::digest(owner.as_bytes()));
     let probe_dir = locate_data_dir()
         .join("five-hour-probes")
         .join(&account_hash[..24]);
@@ -2302,27 +2434,17 @@ fn run_isolated_five_hour_probe(
     let mut cleanup_succeeded = false;
     let result = (|| -> Result<String, String> {
         let source_auth = profile_path(profile_name).join(AUTH_FILE);
-        let db = load_db()?;
-        let selected_account_is_active = db.active.as_deref().is_some_and(|active| {
-            session_from_auth(&profile_path(active).join(AUTH_FILE))
-                .account_id
-                .as_deref()
-                == Some(expected_account_id)
-        });
-        let desktop_auth = current_file(AUTH_FILE);
-        let use_desktop_auth = selected_account_is_active
-            && session_from_auth(&desktop_auth).account_id.as_deref() == Some(expected_account_id);
-        let copy_source = if use_desktop_auth {
-            &desktop_auth
-        } else {
-            &source_auth
-        };
+        let stored = read_auth_value(&source_auth).ok_or("Cannot read profile auth.json.")?;
+        let desktop = read_auth_value(&current_file(AUTH_FILE))
+            .filter(|actual| can_use_desktop_auth(actual, &stored));
+        let selected_account_is_active = desktop.is_some();
+
         let probe_auth = probe_dir.join(AUTH_FILE);
-        fs::copy(copy_source, &probe_auth)
+        replace_json_file(&probe_auth, desktop.as_ref().unwrap_or(&stored))
             .map_err(|error| format!("Failed to prepare isolated login: {error}"))?;
         let matches =
             session_from_auth(&probe_auth).account_id.as_deref() == Some(expected_account_id);
-        trace.log("isolated_auth_prepared", serde_json::json!({"accountMatches": matches, "isolatedHome": probe_dir, "selectedAccountActive": selected_account_is_active, "authSource": if use_desktop_auth { "desktop_read_only_copy" } else { "stored_profile_copy" }}));
+        trace.log("isolated_auth_prepared", serde_json::json!({"accountMatches": matches, "isolatedHome": probe_dir, "selectedAccountActive": selected_account_is_active, "authSource": if selected_account_is_active { "desktop_read_only_copy" } else { "stored_profile_copy" }}));
         if !matches {
             return Err("The isolated login does not match the selected account.".to_string());
         }
@@ -2455,14 +2577,11 @@ fn run_isolated_five_hour_probe(
             return Err("The isolated login no longer matches the selected account.".to_string());
         }
         let db = load_db()?;
-        let selected_account_is_active = db.active.as_deref().is_some_and(|active| {
-            session_from_auth(&profile_path(active).join(AUTH_FILE))
-                .account_id
-                .as_deref()
-                == Some(expected_account_id)
-        });
+        let selected_account_is_active = selected_account_is_active
+            || read_auth_value(&current_file(AUTH_FILE))
+                .is_some_and(|actual| auth_identities_match(&actual, &stored));
         if !db.profiles.contains_key(profile_name)
-            || session_from_auth(&source_auth).account_id.as_deref() != Some(expected_account_id)
+            || read_auth_value(&source_auth).as_ref() != Some(&stored)
         {
             return Err("The selected profile changed while the request was running.".to_string());
         }
@@ -2719,9 +2838,10 @@ fn view_for_profile(meta: &ProfileMeta, active: Option<&String>) -> ProfileView 
 
 fn app_snapshot(state: Option<State<'_, RuntimeState>>) -> Result<AppSnapshot, String> {
     let db = load_db()?;
+    let active = actual_active_profile(&db);
     let mut profiles = Vec::new();
     for meta in db.profiles.values() {
-        profiles.push(view_for_profile(meta, db.active.as_ref()));
+        profiles.push(view_for_profile(meta, active.as_ref()));
     }
     let launch_target = state.and_then(|runtime| {
         runtime
@@ -2731,7 +2851,7 @@ fn app_snapshot(state: Option<State<'_, RuntimeState>>) -> Result<AppSnapshot, S
             .and_then(|guard| guard.as_ref().map(|app| app.target.clone()))
     });
     Ok(AppSnapshot {
-        active: db.active,
+        active,
         codex_dir: codex_dir().display().to_string(),
         data_dir: locate_data_dir().display().to_string(),
         launch_target,
@@ -2754,12 +2874,11 @@ fn start_codex_app(runtime: &RuntimeState) -> Result<String, String> {
             .launch_target
             .lock()
             .map_err(|_| "launch target cache is locked.".to_string())?;
-        if let Some(found) = find_shell_app() {
-            *guard = Some(found);
-        }
+        // Updates, reinstalls and removals invalidate previously cached targets.
+        *guard = find_shell_app();
         guard.clone()
     }
-    .ok_or_else(|| "No ChatGPT/Codex desktop app was found. On macOS, install it in Applications or set CODEX_SWITCH_APP_PATH.".to_string())?;
+    .ok_or_else(|| "No ChatGPT/Codex desktop app was found for this user. Install the desktop app or set CODEX_SWITCH_APP_PATH to its executable (Windows) or app bundle (macOS).".to_string())?;
     platform::start_app(&app)
 }
 
@@ -3355,10 +3474,19 @@ fn open_managed_login_window(
 
 fn prepare_current_for_new_login(run_id: &str) -> Result<String, String> {
     let stop_message = hard_stop_codex_app()?;
-    let db = match load_db() {
+    let mut db = match load_db() {
         Ok(db) => db,
         Err(error) => return Err(error),
     };
+    db.active = actual_active_profile(&db);
+    if db.active.is_none() && current_files_complete() {
+        let session = session_from_auth(&current_file(AUTH_FILE));
+        let base = session.name.or(session.email).or(session.account_id)
+            .unwrap_or_else(|| format!("Codex_Profile_{}", now_stamp()));
+        let name = unique_profile_name(&base)?;
+        save_current_to_profile(&name)?;
+        db = load_db()?;
+    }
     let previous_active = db.active.clone();
     let mut saved_message = "No active profile was saved.".to_string();
     if let Some(active_name) = previous_active.as_deref() {
@@ -3506,6 +3634,12 @@ fn cancel_managed_login(
         thread::sleep(Duration::from_millis(100));
     }
 
+    let desktop_login = managed_login.lock().ok().is_some_and(|login| login.default_browser);
+    if desktop_login && login_recovery_path().exists() {
+        // Stop the login desktop before restoring files; otherwise it can write
+        // the just-cancelled session back over the recovered account.
+        hard_stop_codex_app()?;
+    }
     let restored = match restore_pending_login_recovery() {
         Ok(restored) => restored,
         Err(error) => {
@@ -3718,19 +3852,16 @@ fn build_tray_menu(
         .get_webview_window("main")
         .and_then(|window| window.is_visible().ok())
         .unwrap_or(false);
-    let toggle_label = if window_visible {
-        "Hide window"
-    } else {
-        "Show window"
-    };
-
     menu.append(&MenuItem::with_id(
         app,
-        "tray_toggle_window",
-        toggle_label,
+        "tray_show_window",
+        "Show window",
         true,
         None::<&str>,
     )?)?;
+    if window_visible {
+        menu.append(&MenuItem::with_id(app, "tray_hide_window", "Hide window", true, None::<&str>)?)?;
+    }
     menu.append(&MenuItem::with_id(
         app,
         "tray_login",
@@ -3777,6 +3908,7 @@ fn build_tray_menu(
     Ok(menu)
 }
 
+#[cfg(not(target_os = "macos"))]
 fn ensure_window_on_available_monitor(window: &tauri::WebviewWindow) {
     let Ok(monitors) = window.available_monitors() else {
         return;
@@ -3843,6 +3975,51 @@ fn ensure_window_on_available_monitor(window: &tauri::WebviewWindow) {
 }
 
 fn show_main_window(app: &tauri::AppHandle) {
+    append_diagnostic_log("main show requested");
+    #[cfg(target_os = "macos")]
+    {
+        let handle = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            if let Some(window) = handle.get_webview_window("main") {
+                if let Ok(cursor) = window.cursor_position() {
+                    if let Ok(Some(monitor)) = window.monitor_from_point(cursor.x, cursor.y) {
+                        if let Ok(size) = window.outer_size() {
+                            let position = monitor.position();
+                            let screen = monitor.size();
+                            let _ = window.set_position(PhysicalPosition::new(
+                                position.x + (i64::from(screen.width) - i64::from(size.width)).max(0) as i32 / 2,
+                                position.y + (i64::from(screen.height) - i64::from(size.height)).max(0) as i32 / 2,
+                            ));
+                        }
+                    }
+                }
+                if let Err(error) = platform::reveal_main_window(&window) {
+                    append_diagnostic_log(&format!("main window reveal failed: {error}"));
+                }
+                let _ = window.emit("main-window-revealed", ());
+                let delayed_app = handle.clone();
+                thread::spawn(move || {
+                    // The status menu must finish dismissing before the final
+                    // activation; do not repeat if the user has since hidden it.
+                    thread::sleep(Duration::from_millis(180));
+                    let main_app = delayed_app.clone();
+                    let _ = delayed_app.run_on_main_thread(move || {
+                        if let Some(window) = main_app.get_webview_window("main") {
+                            if window.is_visible().unwrap_or(false) {
+                                if let Err(error) = platform::reveal_main_window(&window) {
+                                    append_diagnostic_log(&format!("deferred main reveal failed: {error}"));
+                                }
+                            }
+                        }
+                    });
+                });
+            }
+            let _ = refresh_tray_menu(&handle);
+        });
+        return;
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
         let _ = window.unminimize();
@@ -3852,6 +4029,7 @@ fn show_main_window(app: &tauri::AppHandle) {
         // or a monitor topology change. Restore normal z-order immediately.
         let _ = window.set_always_on_top(true);
         let _ = window.set_focus();
+        let _ = window.emit("main-window-revealed", ());
         let delayed_window = window.clone();
         thread::spawn(move || {
             thread::sleep(Duration::from_millis(180));
@@ -3862,9 +4040,11 @@ fn show_main_window(app: &tauri::AppHandle) {
         });
     }
     let _ = refresh_tray_menu(app);
+    }
 }
 
 fn hide_main_window(app: &tauri::AppHandle) {
+    append_diagnostic_log("main hide requested");
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.hide();
     }
@@ -3877,7 +4057,9 @@ fn toggle_main_window(app: &tauri::AppHandle) {
         .get_webview_window("main")
         .and_then(|window| window.is_visible().ok())
         .unwrap_or(false);
-    if visible {
+    let minimized = app.get_webview_window("main")
+        .and_then(|window| window.is_minimized().ok()).unwrap_or(false);
+    if visible && !minimized {
         hide_main_window(app);
     } else {
         show_main_window(app);
@@ -3910,11 +4092,40 @@ fn refresh_tray_menu(app: &tauri::AppHandle) -> Result<(), String> {
         .lock()
         .map_err(|_| "tray profile cache is locked.".to_string())?
         .clone();
+    #[cfg(not(target_os = "macos"))]
     let menu = build_tray_menu(app, &profiles).map_err(|error| error.to_string())?;
     let tray = app
         .tray_by_id(TRAY_ID)
         .ok_or_else(|| "tray icon not found".to_string())?;
-    tray.set_menu(Some(menu)).map_err(|error| error.to_string())
+    #[cfg(target_os = "macos")]
+    {
+        let title = profiles.iter().find(|profile| profile.active)
+            .and_then(|profile| profile.primary_left)
+            .filter(|left| left.is_finite())
+            .map(|left| format!("{:.0}%", left.clamp(0.0, 100.0)))
+            .unwrap_or_else(|| "--%".to_string());
+        tray.set_title(Some(title)).map_err(|error| error.to_string())?;
+    }
+    #[cfg(not(target_os = "macos"))]
+    tray.set_menu(Some(menu)).map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn show_tray_context_menu(app: &tauri::AppHandle) {
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        use tauri::menu::ContextMenu;
+        let profiles = handle.state::<RuntimeState>().tray_profiles.lock()
+            .map(|profiles| profiles.clone()).unwrap_or_default();
+        if let (Ok(menu), Some(window)) = (build_tray_menu(&handle, &profiles), handle.get_webview_window("main")) {
+            // Keep the menu local until tracking finishes. Never attach it to
+            // NSStatusItem: newer macOS otherwise intercepts left clicks too.
+            if let Err(error) = menu.popup(window.as_ref().window()) {
+                append_diagnostic_log(&format!("tray context menu failed: {error}"));
+            }
+        }
+    });
 }
 
 fn floating_bar_enabled(app: &tauri::AppHandle) -> bool {
@@ -4214,15 +4425,19 @@ fn hide_side_panel(_app: tauri::AppHandle, _base_width: f64) -> Result<CommandRe
 }
 
 #[tauri::command]
-fn list_profiles(state: State<'_, RuntimeState>) -> Result<AppSnapshot, String> {
-    app_snapshot(Some(state))
+async fn list_profiles(app: tauri::AppHandle) -> Result<AppSnapshot, String> {
+    tauri::async_runtime::spawn_blocking(move || app_snapshot(Some(app.state::<RuntimeState>())))
+        .await.map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
-fn get_app_settings() -> Result<AppSettings, String> {
-    let _guard = APP_SETTINGS_LOCK
-        .lock()
-        .map_err(|_| "App settings are locked.")?;
+async fn get_app_settings() -> Result<AppSettings, String> {
+    tauri::async_runtime::spawn_blocking(read_app_settings)
+        .await.map_err(|error| error.to_string())?
+}
+
+fn read_app_settings() -> Result<AppSettings, String> {
+    let _guard = APP_SETTINGS_LOCK.lock().map_err(|_| "App settings are locked.")?;
     load_settings()
 }
 
@@ -4676,9 +4891,17 @@ fn restore_switch_projects(
 }
 
 fn resume_pending_switch(runtime: &RuntimeState) -> Result<bool, String> {
-    let Some(mut record) = load_switch_recovery()? else {
+    let Some(record) = load_switch_recovery()? else {
         return Ok(false);
     };
+    resume_switch_record(runtime, record)?;
+    Ok(true)
+}
+
+fn resume_switch_record(
+    runtime: &RuntimeState,
+    mut record: SwitchRecoveryRecord,
+) -> Result<(), String> {
     if !profile_files_complete(&record.target_profile) {
         return Err(format!(
             "Cannot recover profile switch because '{}' is incomplete.",
@@ -4690,6 +4913,11 @@ fn resume_pending_switch(runtime: &RuntimeState) -> Result<bool, String> {
         "resuming profile switch stage={} from={:?} target={}",
         record.stage, record.from_profile, record.target_profile
     ));
+
+    // A fallback restart may have reopened Codex after a failed earlier attempt.
+    if record.stage != "requested" && platform::app_is_running()? {
+        hard_stop_codex_app()?;
+    }
 
     if record.stage == "requested" {
         hard_stop_codex_app()?;
@@ -4706,17 +4934,25 @@ fn resume_pending_switch(runtime: &RuntimeState) -> Result<bool, String> {
             }
         }
         let db = load_db()?;
+        let actual_auth = read_auth_value(&current_file(AUTH_FILE));
         let source_matches = record.from_profile.as_deref().is_some_and(|name| {
-            let expected = session_from_auth(&profile_path(name).join(AUTH_FILE)).account_id;
-            expected.is_some() && expected == session_from_auth(&current_file(AUTH_FILE)).account_id
+            let expected_auth = read_auth_value(&profile_path(name).join(AUTH_FILE));
+            match (actual_auth.as_ref(), expected_auth.as_ref()) {
+                (Some(actual), Some(expected)) => auth_identities_match(actual, expected),
+                _ => false,
+            }
         });
         append_diagnostic_log(&format!(
             "profile switch source identity verified={} from={:?} target={}",
             source_matches, record.from_profile, record.target_profile
         ));
         if let Some(active_name) = record.from_profile.as_deref() {
-            if db.profiles.contains_key(active_name) && current_files_complete() {
+            if source_matches && db.profiles.contains_key(active_name) && current_files_complete() {
                 save_current_to_profile(active_name)?;
+            } else if !source_matches {
+                append_diagnostic_log(
+                    "stale source profile skipped; saved credentials were left intact",
+                );
             }
         }
         set_switch_stage(&mut record, "current-saved")?;
@@ -4760,13 +4996,36 @@ fn resume_pending_switch(runtime: &RuntimeState) -> Result<bool, String> {
     }
 
     thread::sleep(Duration::from_millis(500));
-    start_codex_app(runtime)?;
+    finish_switch(
+        || start_codex_app(runtime).map(|_| ()),
+        clear_switch_recovery,
+    )?;
     append_diagnostic_log(&format!(
         "profile switch completed target={}",
         record.target_profile
     ));
-    clear_switch_recovery()?;
-    Ok(true)
+    Ok(())
+}
+
+fn finish_switch(
+    start: impl FnOnce() -> Result<(), String>,
+    clear: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    start()?;
+    clear()
+}
+
+fn recover_before_switch(
+    pending: Option<SwitchRecoveryRecord>,
+    requested: &str,
+    resume: impl FnOnce(SwitchRecoveryRecord) -> Result<(), String>,
+) -> Result<bool, String> {
+    let Some(record) = pending else {
+        return Ok(false);
+    };
+    let same_target = record.target_profile == requested;
+    resume(record)?;
+    Ok(same_target)
 }
 
 #[tauri::command]
@@ -4778,6 +5037,15 @@ async fn switch_profile(
     let requested_profile = profile_name.clone();
     let switch_result = tauri::async_runtime::spawn_blocking(move || {
         let runtime = worker_app.state::<RuntimeState>();
+        {
+            let login = runtime
+                .managed_login
+                .lock()
+                .map_err(|_| "Login state unavailable")?;
+            if login.run_id.is_some() && !login.terminal {
+                return Err("Finish or cancel the active login before switching profiles.".into());
+            }
+        }
         // Switching must not overlap usage auth writeback or isolated CLI probes.
         append_diagnostic_log(&format!(
             "profile switch waiting for account operation lock target={requested_profile}"
@@ -4789,23 +5057,34 @@ async fn switch_profile(
         append_diagnostic_log(&format!(
             "profile switch account operation lock acquired target={requested_profile}"
         ));
-        let db = load_db()?;
+        // Restored credentials alone do not imply that project sync and startup completed.
+        if recover_before_switch(load_switch_recovery()?, &requested_profile, |record| {
+            resume_switch_record(&runtime, record)
+        })? {
+            return Ok(());
+        }
+        let mut db = load_db()?;
         if !db.profiles.contains_key(&requested_profile) {
             return Err(format!("Profile '{}' was not found.", requested_profile));
         }
         if !profile_files_complete(&requested_profile) {
             return Err(format!("Profile '{}' is incomplete.", requested_profile));
         }
-        if db.active.as_deref() == Some(requested_profile.as_str()) {
+        let actual_active = actual_active_profile(&db);
+        if actual_active.as_deref() == Some(requested_profile.as_str()) {
+            if db.active != actual_active {
+                db.active = actual_active;
+                save_db(&db)?;
+            }
             return Ok(());
         }
 
         let record = SwitchRecoveryRecord {
-            from_profile: db.active,
+            from_profile: actual_active,
             target_profile: requested_profile,
             stage: "requested".to_string(),
             started_at: Utc::now().to_rfc3339(),
-            sync_local_projects: get_app_settings()
+            sync_local_projects: read_app_settings()
                 .map(|settings| settings.sync_local_projects)
                 .unwrap_or_else(|error| {
                     append_diagnostic_log(&format!("project sync settings unavailable: {error}"));
@@ -4855,10 +5134,67 @@ async fn switch_profile(
     app_snapshot(Some(app.state::<RuntimeState>()))
 }
 
+fn start_desktop_browser_login(
+    app: tauri::AppHandle,
+    run_id: String,
+    managed_login: Arc<Mutex<ManagedLoginRuntime>>,
+) {
+    thread::spawn(move || {
+        let result = (|| -> Result<(), String> {
+            {
+                let mut login = managed_login.lock().map_err(|_| "Login state unavailable")?;
+                if login.run_id.as_deref() != Some(&run_id) || login.terminal { return Ok(()); }
+                login.preparing_current = true;
+                login.message = "Saving the current profile and preparing desktop browser login...".into();
+            }
+            let original_signature = core::auth_files::signature(&codex_dir()).ok();
+            let prepared = prepare_current_for_new_login(&run_id);
+            if let Ok(mut login) = managed_login.lock() { login.preparing_current = false; }
+            prepared?;
+            {
+                let login = managed_login.lock().map_err(|_| "Login state unavailable")?;
+                if login.run_id.as_deref() != Some(&run_id) || login.terminal { return Ok(()); }
+                start_codex_app(&app.state::<RuntimeState>())?;
+            }
+            let started = std::time::Instant::now();
+            let mut previous_signature = None;
+            loop {
+                thread::sleep(Duration::from_secs(1));
+                let mut login = managed_login.lock().map_err(|_| "Login state unavailable")?;
+                if login.run_id.as_deref() != Some(&run_id) || login.terminal || login.profile_saved { return Ok(()); }
+                if started.elapsed() > Duration::from_secs(20 * 60) {
+                    return Err("Default-browser login timed out after 20 minutes.".into());
+                }
+                let state = current_login_state();
+                let stable = state.ready && state.signature.is_some()
+                    && state.signature != original_signature
+                    && state.signature == previous_signature;
+                previous_signature = state.signature;
+                login.completed = stable;
+                login.web_session_finished = stable;
+                login.message = if stable {
+                    "Desktop login confirmed. Saving the new account profile...".into()
+                } else {
+                    "Sign in from the Codex desktop app using your default browser. Waiting for valid new credentials...".into()
+                };
+            }
+        })();
+        if let Err(error) = result {
+            if !login_recovery_path().exists() {
+                // Preparation may fail after stopping the desktop but before a
+                // recovery journal exists. Bring the unchanged session back.
+                let _ = start_codex_app(&app.state::<RuntimeState>());
+            }
+            let _ = cancel_managed_login(&app, &managed_login, &run_id, &error, true, true);
+        }
+    });
+}
+
 #[tauri::command]
 async fn login_new_account(
     app: tauri::AppHandle,
     state: State<'_, RuntimeState>,
+    default_browser: Option<bool>,
 ) -> Result<CommandResult, String> {
     core::auth_files::check_store(&codex_dir())?;
     let run_id = Uuid::new_v4().simple().to_string();
@@ -4867,11 +5203,19 @@ async fn login_new_account(
             .managed_login
             .lock()
             .map_err(|_| "Managed login state is unavailable.".to_string())?;
+        if login.run_id.is_some() && !login.terminal {
+            return Err("A login flow is already active. Finish or cancel it first.".into());
+        }
         *login = ManagedLoginRuntime {
+            default_browser: default_browser.unwrap_or(false),
             run_id: Some(run_id.clone()),
             message: "Opening the ChatGPT sign-in session...".to_string(),
             ..ManagedLoginRuntime::default()
         };
+    }
+    if default_browser.unwrap_or(false) {
+        start_desktop_browser_login(app, run_id, Arc::clone(&state.managed_login));
+        return Ok(CommandResult::ok("Preparing Codex for default-browser sign-in. Follow the sign-in flow in the desktop app."));
     }
     open_managed_login_window(
         &app,
@@ -4995,8 +5339,21 @@ fn finish_login_new_account(
     app: tauri::AppHandle,
     state: State<'_, RuntimeState>,
 ) -> Result<AppSnapshot, String> {
+    {
+        let mut login = state.managed_login.lock().map_err(|_| "Login state unavailable")?;
+        if login.run_id.is_none() || login.terminal || login.saving_profile {
+            return Err("No completed login is available to save, or saving is already in progress.".into());
+        }
+        if !login.completed || !login.web_session_finished {
+            return Err("Login credentials have not been confirmed yet.".into());
+        }
+        login.saving_profile = true;
+    }
     let result = (|| -> Result<AppSnapshot, String> {
-        let state_now = current_login_state();
+        let state_now = get_login_state(state.clone());
+        if state_now.terminal {
+            return Err("This login flow has already ended; no profile was saved.".into());
+        }
         if !state_now.ready {
             return Err(state_now.message);
         }
@@ -5032,6 +5389,7 @@ fn finish_login_new_account(
         if let Ok(mut login) = state.managed_login.lock() {
             login.terminal = true;
             login.profile_saved = true;
+            login.saving_profile = false;
             login.message = format!("New profile '{name}' was saved successfully.");
         }
         app_snapshot(Some(state.clone()))
@@ -5423,6 +5781,30 @@ fn get_floating_bar(app: tauri::AppHandle) -> FloatingBarPayload {
     floating_bar_payload(&app)
 }
 
+#[tauri::command]
+async fn prepare_usage_notifications(_app: tauri::AppHandle) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    return tauri::async_runtime::spawn_blocking(platform::macos_notifications::request_permission).await.map_err(|e| e.to_string())?;
+    #[cfg(not(target_os = "macos"))]
+    _app.notification().request_permission().map(|_| ()).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn notify_usage_decrease(_app: tauri::AppHandle, profile_name: String, previous: f64, current: f64) -> Result<(), String> {
+    if !previous.is_finite() || !current.is_finite() || current < 0.0 || previous > 100.0 || current >= previous {
+        return Err("Invalid quota decrease".into());
+    }
+    #[cfg(target_os = "macos")]
+    return tauri::async_runtime::spawn_blocking(move || platform::macos_notifications::send(
+        &format!("{} 额度正在走动", profile_name), &format!("五小时剩余额度：{}% → {}%", previous, current)
+    )).await.map_err(|e| e.to_string())?;
+    #[cfg(not(target_os = "macos"))]
+    _app.notification().builder()
+        .title(format!("{} 额度正在走动", profile_name))
+        .body(format!("五小时剩余额度：{}% → {}%", previous, current))
+        .show().map_err(|e| e.to_string())
+}
+
 pub fn run() {
     install_panic_reporter();
     configure_native_crash_dumps();
@@ -5447,7 +5829,10 @@ pub fn run() {
         return;
     }
 
-    let run_result = tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(windows)]
+    let builder = builder.plugin(tauri_plugin_notification::init());
+    let run_result = builder
         .manage(RuntimeState {
             launch_target: Mutex::new(find_shell_app()),
             tray_profiles: Mutex::new(Vec::new()),
@@ -5457,6 +5842,10 @@ pub fn run() {
             managed_login: Arc::new(Mutex::new(ManagedLoginRuntime::default())),
         })
         .setup(move |app| {
+            #[cfg(target_os = "macos")]
+            platform::macos_notifications::initialize();
+            #[cfg(target_os = "macos")]
+            app.set_activation_policy(tauri::ActivationPolicy::Accessory);
             match restore_pending_login_recovery() {
                 Ok(Some(_record)) => {
                     schedule_web_session_cleanup(app.handle().clone());
@@ -5501,23 +5890,45 @@ pub fn run() {
                 #[cfg(target_os = "macos")]
                 thread::sleep(Duration::from_secs(6 * 60 * 60));
             });
-            let menu = build_tray_menu(app.handle(), &[])?;
-            TrayIconBuilder::with_id(TRAY_ID)
+            let tray_builder = TrayIconBuilder::with_id(TRAY_ID)
                 .tooltip("Codex Switch")
                 .icon(APP_ICON)
-                .menu(&menu)
-                .show_menu_on_left_click(cfg!(target_os = "macos"))
+                .icon_as_template(cfg!(target_os = "macos"))
+                .show_menu_on_left_click(false);
+            #[cfg(not(target_os = "macos"))]
+            let tray_builder = tray_builder.menu(&build_tray_menu(app.handle(), &[])?);
+            tray_builder
                 .on_tray_icon_event(|tray, event| {
-                    if let TrayIconEvent::DoubleClick {
+                    if matches!(event, TrayIconEvent::Click { .. }) {
+                        append_diagnostic_log(&format!("tray mouse event: {event:?}"));
+                    }
+                    #[cfg(target_os = "macos")]
+                    if matches!(event, TrayIconEvent::Click {
+                        button: MouseButton::Right,
+                        button_state: tauri::tray::MouseButtonState::Down,
+                        ..
+                    }) {
+                        show_tray_context_menu(tray.app_handle());
+                        return;
+                    }
+                    #[cfg(target_os = "macos")]
+                    let toggle = matches!(event, TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: tauri::tray::MouseButtonState::Up,
+                        ..
+                    });
+                    #[cfg(not(target_os = "macos"))]
+                    let toggle = matches!(event, TrayIconEvent::DoubleClick {
                         button: MouseButton::Left,
                         ..
-                    } = event
-                    {
+                    });
+                    if toggle {
                         recover_floating_bar(tray.app_handle());
                         toggle_main_window(tray.app_handle());
                     }
                 })
                 .build(app)?;
+            refresh_tray_menu(app.handle())?;
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -5531,7 +5942,14 @@ pub fn run() {
         })
         .on_menu_event(|app, event| {
             let id = event.id().as_ref();
-            if id == "tray_toggle_window" {
+            if id.starts_with("tray_") {
+                append_diagnostic_log(&format!("tray menu event: {id}"));
+            }
+            if id == "tray_show_window" {
+                show_main_window(app);
+            } else if id == "tray_hide_window" {
+                hide_main_window(app);
+            } else if id == "tray_toggle_window" {
                 recover_floating_bar(app);
                 toggle_main_window(app);
             } else if id == "tray_login" {
@@ -5565,6 +5983,8 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            prepare_usage_notifications,
+            notify_usage_decrease,
             get_app_settings,
             get_app_version,
             commands::get_platform_info,
@@ -5630,6 +6050,168 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn active_profile_comes_from_credentials_instead_of_a_migrated_hint() {
+        let first = serde_json::json!({"tokens": {"account_id": "account-126"}});
+        let second = serde_json::json!({"tokens": {"account_id": "account-163"}});
+        let profiles = [("ZhangYuXiang", &first), ("dated-profile", &second)];
+        assert_eq!(
+            resolve_active_profile(Some("dated-profile"), &first, profiles),
+            Some("ZhangYuXiang".into())
+        );
+        assert_eq!(
+            resolve_active_profile(Some("dated-profile"), &second, profiles),
+            Some("dated-profile".into())
+        );
+        assert!(!auth_identities_match(&first, &second));
+    }
+
+    #[test]
+    fn unknown_accounts_and_ambiguous_aliases_do_not_trust_a_stale_active_hint() {
+        let first = serde_json::json!({"tokens": {"account_id": "account-a"}});
+        let other = serde_json::json!({"tokens": {"account_id": "account-b"}});
+        assert_eq!(
+            resolve_active_profile(Some("a"), &other, [("a", &first)]),
+            None
+        );
+        assert_eq!(
+            resolve_active_profile(None, &first, [("a", &first), ("alias", &first)]),
+            None
+        );
+        assert_eq!(
+            resolve_active_profile(Some("alias"), &first, [("a", &first), ("alias", &first)]),
+            Some("alias".into())
+        );
+        assert_eq!(
+            resolve_active_profile(Some("a"), &serde_json::json!({}), [("a", &first)]),
+            None
+        );
+    }
+
+    fn workspace_auth(user: &str) -> Value {
+        use base64::Engine;
+        let payload = serde_json::json!({"https://api.openai.com/auth": {
+            "chatgpt_account_id": "shared-workspace", "chatgpt_user_id": user
+        }});
+        let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(payload.to_string());
+        serde_json::json!({"tokens": {
+            "account_id": "shared-workspace", "access_token": format!("e30.{encoded}.fixture")
+        }})
+    }
+
+    #[test]
+    fn workspace_members_with_different_user_identities_are_not_profile_aliases() {
+        let first = workspace_auth("first-user");
+        let second = workspace_auth("second-user");
+        assert!(!auth_identities_match(&first, &second));
+        assert_eq!(
+            resolve_active_profile(
+                Some("second"),
+                &first,
+                [("first", &first), ("second", &second)]
+            ),
+            Some("first".into())
+        );
+    }
+
+    #[test]
+    fn stale_hint_cannot_select_a_different_workspace_member_for_usage() {
+        let first = workspace_auth("a");
+        let second = workspace_auth("b");
+        let mut current = second.clone();
+        current["last_refresh"] = serde_json::json!("new");
+        let resolve =
+            || resolve_active_profile(Some("A"), &current, [("A", &first), ("B", &second)]);
+        assert!(!usage_matches_profile(&current, &first, "A", resolve));
+        assert!(usage_matches_profile(&current, &second, "B", resolve));
+        assert!(!usage_matches_profile(&current, &second, "B", || None));
+        let unknown = serde_json::json!({"tokens":{"account_id":"shared-workspace"}});
+        assert!(!usage_matches_profile(&unknown, &second, "B", resolve));
+    }
+
+    #[test]
+    fn usage_and_probe_reject_cross_user_and_inflight_changes() {
+        let dir = env::temp_dir().join(format!("csw-sync-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let desktop = dir.join("desktop.json");
+        let profile = dir.join("saved.json");
+        let a = workspace_auth("a");
+        let b = workspace_auth("b");
+        let mut fresh = a.clone();
+        fresh["last_refresh"] = serde_json::json!("new");
+        fs::write(&profile, a.to_string()).unwrap();
+        fs::write(&desktop, b.to_string()).unwrap();
+        assert!(sync_usage_auth(&desktop, &profile, &b, &a).is_err());
+        assert!(sync_usage_auth(&desktop, &profile, &fresh, &a).is_err());
+        assert!(save_five_hour_probe_auth(&profile, &desktop, "shared-workspace", false).is_err());
+        assert_eq!(fs::read_to_string(&profile).unwrap(), a.to_string());
+        fs::write(&desktop, fresh.to_string()).unwrap();
+        fs::write(&profile, b.to_string()).unwrap();
+        assert!(sync_usage_auth(&desktop, &profile, &fresh, &a).is_err());
+        assert_eq!(fs::read_to_string(&profile).unwrap(), b.to_string());
+        fs::write(&profile, a.to_string()).unwrap();
+        sync_usage_auth(&desktop, &profile, &fresh, &a).unwrap();
+        assert_eq!(read_auth_value(&profile), Some(fresh));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn retry_after_restore_keeps_journal_until_startup_succeeds() {
+        for stage in ["target-restored", "projects-checked"] {
+            let pending = SwitchRecoveryRecord {
+                from_profile: Some("A".into()),
+                target_profile: "B".into(),
+                stage: stage.into(),
+                started_at: String::new(),
+                sync_local_projects: true,
+                project_sync: None,
+            };
+            let mut cleared = false;
+            let failed = recover_before_switch(Some(pending.clone()), "B", |record| {
+                assert_eq!(record.stage, stage);
+                finish_switch(
+                    || Err("startup failed".into()),
+                    || {
+                        cleared = true;
+                        Ok(())
+                    },
+                )
+            });
+            assert_eq!(failed, Err("startup failed".into()));
+            assert!(!cleared);
+            assert!(recover_before_switch(Some(pending.clone()), "B", |record| {
+                assert_eq!(record.stage, stage);
+                finish_switch(
+                    || Ok(()),
+                    || {
+                        cleared = true;
+                        Ok(())
+                    },
+                )
+            })
+            .unwrap());
+            assert!(cleared);
+            assert!(
+                recover_before_switch(Some(pending.clone()), "C", |_| Err("failed".into()))
+                    .is_err()
+            );
+            assert!(!recover_before_switch(Some(pending), "C", |_| Ok(())).unwrap());
+        }
+        assert!(!recover_before_switch(None, "B", |_| panic!("no recovery expected")).unwrap());
+    }
+
+    #[test]
+    fn api_key_profiles_are_matched_without_inventing_a_chatgpt_account() {
+        let first = serde_json::json!({"OPENAI_API_KEY": "fixture-first"});
+        let second = serde_json::json!({"OPENAI_API_KEY": "fixture-second"});
+        assert!(auth_identities_match(&first, &first));
+        assert!(!auth_identities_match(&first, &second));
+        assert!(!auth_identities_match(
+            &serde_json::json!({}),
+            &serde_json::json!({})
+        ));
+    }
 
     #[test]
     fn optional_subscription_failure_does_not_block_authenticated_login() {

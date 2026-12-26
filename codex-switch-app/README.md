@@ -67,9 +67,17 @@ Codex files use `CODEX_HOME` when set, otherwise the user's `~/.codex`. Valid JS
 
 File-based profiles support `cli_auth_credentials_store = "file"` (including the default when absent). Explicit `keyring`, `auto`, and `ephemeral` modes are detected and rejected before switching. The app does not change the credential-store setting. Native Keychain integration is a later compatibility milestone.
 
+The active profile is resolved from the desktop's actual credential identity. The saved active name is only a hint for verified aliases of the same account. A stale migrated label cannot skip a requested account switch or cause the desktop credentials to overwrite a different profile. Unmatched source credentials remain in the switch backup instead of being written into the stale source profile.
+
 Do not copy a whole Windows `config.toml` to a Mac: paths, MCP commands, and installed tools are machine-specific. CloudBase installation identity remains device-local. Shared code and releases do not synchronize credentials, web sessions, or purchases between computers.
 
 Never commit credentials, profile data, `.env` files, or signing keys. The embedded CloudBase config contains public routing identifiers only; server credentials stay in the server environment.
+
+## Windows desktop app discovery
+
+Windows resolves the current user's registered `OpenAI.Codex`, `OpenAI.ChatGPT`, or older `OpenAI.ChatGPT-Desktop` package and reads its manifest to identify the main desktop entry. It builds the AUMID from that installation's package family and application ID, without storing a username, package version, publisher suffix, or installation directory. Codex is preferred when both products are installed; auxiliary entries such as Skydive are excluded. Missing Start-menu shortcuts do not prevent manifest-based discovery.
+
+Launching uses Windows application activation and waits for a window owned by the registered application identity. Electron's temporary launcher PID may exit after handing off to an existing instance; this is not treated as a launch failure. Identity matching also handles an existing instance still running from an older Store version. Failures are reported rather than treating an Explorer process as a successful launch. Targets are resolved again after updates or reinstalls. Shutdown checks the registered executable/package location and application identity, preserves unrelated applications named ChatGPT, and also stops Codex CLI writers before profile switching. For an unpackaged installation, `CODEX_SWITCH_APP_PATH` can explicitly point to `ChatGPT.exe` or `Codex.exe`.
 
 ## macOS beta acceptance
 

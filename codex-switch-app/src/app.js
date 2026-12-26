@@ -15,6 +15,11 @@ var loginStableCount = 0;
 var initialUsageRefreshed = false;
 var usageCache = {};
 var usageRefreshTimer = null;
+var monitoredUsageRefreshTimer = null;
+var profileMonitors = loadProfileMonitors();
+var monitorBaselines = new Map();
+var usageActivityTimer = null;
+var usageRequests = new Map();
 var usageRefreshRunning = false;
 var usageRefreshRunId = 0;
 var fiveHourRequestRunning = false;
@@ -222,6 +227,8 @@ var i18n = {
     inventoryEmpty: "No cloud profiles",
     cloudNotConfigured: "CloudBase is not configured",
     newProfileLoginTitle: "New Profile Login",
+    defaultBrowserLogin: "Authorize in the default browser",
+    defaultBrowserLoginHint: "When selected, save and back up the current profile, then restart Codex signed out. Sign in from Codex using your default browser. Cancelling restores the previous profile. Subscription expiry may not refresh without an internal web session.",
     newProfileLoginMessage: "Sign in to ChatGPT first. Your current profile remains active until the web session is confirmed. Cancelling later will restore it automatically.",
     loginWaiting: "Waiting for ChatGPT sign-in. You can cancel at any time."
   },
@@ -335,6 +342,8 @@ var i18n = {
     inventoryEmpty: "暂无云端档案",
     cloudNotConfigured: "CloudBase 尚未配置",
     newProfileLoginTitle: "新建配置档案",
+    defaultBrowserLogin: "使用默认浏览器授权",
+    defaultBrowserLoginHint: "选中后会保存并备份当前档案，重启 Codex 到未登录状态。请从 Codex 发起默认浏览器授权；取消后恢复原档案。此模式不保存内置网页会话，订阅到期信息可能无法持续刷新。",
     newProfileLoginMessage: "请先登录 ChatGPT。网页会话确认前不会改动当前档案；之后如取消或授权失败，程序会自动恢复原档案。",
     loginWaiting: "正在等待 ChatGPT 登录，可随时放弃。"
   }
@@ -368,6 +377,9 @@ var els = {
   confirmLayer: document.getElementById("confirmLayer"),
   confirmTitle: document.getElementById("confirmTitle"),
   confirmMessage: document.getElementById("confirmMessage"),
+  defaultBrowserOption: document.getElementById("defaultBrowserOption"),
+  defaultBrowserLogin: document.getElementById("defaultBrowserLogin"),
+  defaultBrowserLabel: document.getElementById("defaultBrowserLabel"),
   confirmInput: document.getElementById("confirmInput"),
   confirmChoice: document.getElementById("confirmChoice"),
   confirmCancelBtn: document.getElementById("confirmCancelBtn"),
@@ -1034,6 +1046,63 @@ function displayedFiveHourLeft(profile) {
   return profile.secondaryLeft === 0 ? 0 : profile.primaryLeft;
 }
 
+function usageActivityState(lastDecreaseAt, now) {
+  var age = now - lastDecreaseAt;
+  if (!Number.isFinite(lastDecreaseAt) || lastDecreaseAt <= 0 || age < 0) return "gray";
+  return age < 60000 ? "green" : age < 300000 ? "yellow" : age < 600000 ? "blue" : "gray";
+}
+
+function usageActivityTime(lastDecreaseAt) {
+  if (!Number.isFinite(lastDecreaseAt) || lastDecreaseAt <= 0) return "";
+  var time = new Date(lastDecreaseAt);
+  if (!Number.isFinite(time.getTime())) return "";
+  return String(time.getHours()).padStart(2, "0") + ":" + String(time.getMinutes()).padStart(2, "0");
+}
+
+function loadProfileMonitors() {
+  try {
+    var value = JSON.parse(window.localStorage.getItem("codex-switch-profile-monitors") || "{}");
+    return value && typeof value === "object" && !Array.isArray(value) ? value : {};
+  } catch (error) { return {}; }
+}
+
+function isProfileMonitored(name) {
+  return Object.prototype.hasOwnProperty.call(profileMonitors, name) && profileMonitors[name] === true;
+}
+
+function toggleProfileMonitor(name) {
+  var enabled = !isProfileMonitored(name);
+  if (enabled) Object.defineProperty(profileMonitors, name, { value: true, configurable: true, enumerable: true, writable: true });
+  else delete profileMonitors[name];
+  monitorBaselines.delete(name);
+  if (usageCache[name]) delete usageCache[name].lastDecreaseAt;
+  try { window.localStorage.setItem("codex-switch-profile-monitors", JSON.stringify(profileMonitors)); }
+  catch (error) { console.warn("save profile monitors failed", error); }
+  saveUsageCache();
+  renderProfiles();
+  if (enabled) {
+    invokeBackend("prepare_usage_notifications").catch(function (error) {
+      showToast((currentLanguage === "zh-cn" ? "通知不可用：" : "Notifications unavailable: ") + String(error));
+    });
+    if (!profileSwitchRunning && !loginWatchTimer) refreshOneProfileUsage(name, { silent: true });
+  }
+}
+
+// Lucide Monitor / Monitor Off (ISC / MIT), see assets/lucide-LICENSE.txt.
+function profileMonitorIcon(enabled) {
+  return '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+    (enabled ? '<rect width="20" height="14" x="2" y="3" rx="2"/><path d="M8 21h8M12 17v4"/>' : '<path d="M12 17v4M17 17H4a2 2 0 0 1-2-2V5a2 2 0 0 1 1.184-1.826M2 2l20 20M8 21h8M8.656 3H20a2 2 0 0 1 2 2v10a2 2 0 0 1-.293 1.042"/>') + '</svg>';
+}
+
+function updateUsageActivityDots() {
+  var dots = els.profileList.querySelectorAll("[data-usage-activity]");
+  for (var i = 0; i < dots.length; i += 1) {
+    var cached = usageCache[dots[i].getAttribute("data-usage-activity")] || {};
+    dots[i].className = "usage-activity-dot " + usageActivityState(cached.lastDecreaseAt, Date.now());
+    dots[i].title = usageActivityTime(cached.lastDecreaseAt);
+  }
+}
+
 function formatUsagePercent(value) {
   return typeof value === "number" ? Math.round(value) + "%" : "-";
 }
@@ -1098,11 +1167,19 @@ function buildMockProfiles(count) {
   return items.slice(0, count);
 }
 
-function showConfirmDialog(title, message) {
+function showConfirmDialog(title, message, options) {
   return new Promise(function (resolve) {
     confirmDialogOpen = true;
     els.confirmTitle.textContent = title;
     els.confirmMessage.textContent = message;
+    if (els.defaultBrowserOption) {
+      els.defaultBrowserOption.hidden = !(options && options.defaultBrowser);
+      els.defaultBrowserLogin.checked = false;
+      els.defaultBrowserLabel.textContent = t("defaultBrowserLogin");
+      els.defaultBrowserLogin.onchange = function () {
+        els.confirmMessage.textContent = this.checked ? t("defaultBrowserLoginHint") : message;
+      };
+    }
     els.confirmInput.hidden = true;
     els.confirmChoice.hidden = true;
     els.confirmInput.value = "";
@@ -1111,6 +1188,11 @@ function showConfirmDialog(title, message) {
     els.confirmOkBtn.focus();
 
     function cleanup(result) {
+      var defaultBrowser = !!(options && options.defaultBrowser && els.defaultBrowserLogin.checked);
+      if (els.defaultBrowserOption) {
+        els.defaultBrowserOption.hidden = true;
+        els.defaultBrowserLogin.onchange = null;
+      }
       confirmDialogOpen = false;
       els.confirmLayer.classList.remove("show");
       els.confirmLayer.setAttribute("aria-hidden", "true");
@@ -1118,7 +1200,7 @@ function showConfirmDialog(title, message) {
       els.confirmCancelBtn.onclick = null;
       els.confirmLayer.onclick = null;
       els.confirmInput.onkeydown = null;
-      resolve(result);
+      resolve(options && options.defaultBrowser ? { confirmed: result, defaultBrowser: defaultBrowser } : result);
     }
 
     els.confirmOkBtn.onclick = function () {
@@ -1621,12 +1703,16 @@ function renderProfiles() {
     var fiveHourReset = resetParts[0] || "-";
     var weeklyReset = resetParts.length > 1 ? resetParts.slice(1).join(" | ") : "";
     var canStartFiveHour = !profile.active && !fiveHourRequestRunning && !isMockMode;
+    var activeBadge = profile.active ? '<span class="profile-badge">active</span>' : "";
+    var monitoring = isProfileMonitored(profile.name);
+    var monitorLabel = currentLanguage === "zh-cn" ? (monitoring ? "关闭额度监控（恢复60秒刷新）" : "开启额度监控（10秒刷新并通知）") : (monitoring ? "Disable quota monitoring (60s refresh)" : "Enable quota monitoring (10s refresh and notifications)");
     card.innerHTML =
       '<div class="profile-card-header">' +
       '  <div class="profile-name">' +
       escapeHtml(profile.name) +
       "  </div>" +
-      (profile.active ? '<span class="profile-badge">active</span>' : "") +
+      activeBadge +
+      '<button class="profile-monitor-button' + (monitoring ? ' enabled' : '') + '" data-profile-monitor="' + escapeHtml(profile.name) + '" aria-pressed="' + monitoring + '" title="' + monitorLabel + '" aria-label="' + monitorLabel + '">' + profileMonitorIcon(monitoring) + '</button>' +
       '  <button class="profile-config-button" data-profile-config="' +
       escapeHtml(profile.name) +
       '" title="' + escapeHtml(t("configContent")) + '" aria-label="' + escapeHtml(t("configContent")) + '">' +
@@ -1650,7 +1736,9 @@ function renderProfiles() {
       "</div>" +
       '<div class="usage-strip">' +
       '  <div class="usage-row"><span class="usage-row-label">' + escapeHtml(t("usageLeftCombined")) + '</span>' +
-      '    <span class="usage-values"><strong class="usage-value-primary ' + usageTone + '">' + usageText + '</strong>' +
+      '    <span class="usage-values">' +
+      (monitoring ? '<i class="usage-activity-dot ' + usageActivityState((usageCache[profile.name] || {}).lastDecreaseAt, Date.now()) + '" title="' + usageActivityTime((usageCache[profile.name] || {}).lastDecreaseAt) + '" data-usage-activity="' + escapeHtml(profile.name) + '" role="img" aria-label="' + (currentLanguage === "zh-cn" ? '额度下降：绿点不足1分钟，黄点1至5分钟，蓝点5至10分钟，灰点已满10分钟或尚未检测到' : 'Quota decrease: green under 1 minute, yellow 1–5 minutes, blue 5–10 minutes, gray after 10 minutes or not yet detected') + '"></i>' : "") +
+      '<strong class="usage-value-primary ' + usageTone + '">' + usageText + '</strong>' +
       '      <span class="usage-value-separator">|</span><strong class="usage-value-weekly">' + weeklyUsageText + "</strong></span>" +
       "  </div>" +
       '  <div class="usage-bar">' +
@@ -1667,7 +1755,7 @@ function renderProfiles() {
         suppressNextCardClick = false;
         return;
       }
-      if (event.target.closest(".profile-config-button, .five-hour-reset-time[role='button']")) return;
+      if (event.target.closest(".profile-config-button, .profile-monitor-button, .five-hour-reset-time[role='button']")) return;
       selectedName = this.getAttribute("data-profile");
       fiveHourConfirmedProfiles.delete(selectedName);
       selectedVisualName = selectedName;
@@ -1676,6 +1764,11 @@ function renderProfiles() {
       if (sideMode === "config") renderConfig();
       setStatus("Selected profile: " + selectedName);
     };
+    card.querySelector(".profile-monitor-button").onclick = function (event) {
+      event.stopPropagation();
+      toggleProfileMonitor(this.getAttribute("data-profile-monitor"));
+    };
+    card.querySelector(".profile-monitor-button").onpointerdown = function (event) { event.stopPropagation(); };
     card.querySelector(".profile-config-button").onclick = function (event) {
       event.stopPropagation();
       renderProfileConfig(this.getAttribute("data-profile-config"));
@@ -1877,7 +1970,23 @@ function cleanupProfileCardDrag() {
   dragState = null;
 }
 
+function resetRootScroll() {
+  [document.scrollingElement, document.documentElement, document.body, els.appShell, document.querySelector(".workspace")].forEach(function (element) {
+    if (element) element.scrollLeft = 0;
+  });
+}
+
+window.addEventListener("focus", function () {
+  resetRootScroll();
+  window.requestAnimationFrame(resetRootScroll);
+});
+
 function closeSide() {
+  if (els.sidePanel.contains(document.activeElement)) {
+    document.activeElement.blur();
+    document.getElementById("moreBtn").focus({ preventScroll: true });
+  }
+  els.sidePanel.inert = true;
   sideMode = "";
   sideOpen = false;
   if (storePanelResizeObserver) {
@@ -1892,6 +2001,7 @@ function closeSide() {
   updateProfileHintVisibility();
   els.sidePanel.setAttribute("aria-hidden", "true");
   els.sideControls.innerHTML = "";
+  resetRootScroll();
   syncTauriWindowSize(getLayoutWindowWidth());
   if (!invoke) return;
   invoke("hide_side_panel", {
@@ -2082,15 +2192,25 @@ function applyProfileUsage(usage, options) {
   if (!usage || !usage.profileName) return;
   var shouldRender = !options || options.render !== false;
   var previousUsage = usageCache[usage.profileName] || {};
+  var validPrimary = typeof usage.primaryLeft === "number" && Number.isFinite(usage.primaryLeft);
+  var monitoring = isProfileMonitored(usage.profileName);
+  var baseline = monitorBaselines.get(usage.profileName);
+  var decreased = monitoring && validPrimary && Number.isFinite(baseline) && usage.primaryLeft < baseline;
+  if (monitoring && validPrimary) monitorBaselines.set(usage.profileName, usage.primaryLeft);
   usageCache[usage.profileName] = {
     plan: usage.plan,
-    primaryLeft: usage.primaryLeft,
+    primaryLeft: validPrimary ? usage.primaryLeft : previousUsage.primaryLeft,
+    lastDecreaseAt: decreased ? Date.now() : previousUsage.lastDecreaseAt,
     primaryResetAt: usage.primaryResetAt,
     secondaryLeft: usage.secondaryLeft,
     expiresAt: usage.expiresAt || previousUsage.expiresAt || "",
     reset: usage.reset
   };
   saveUsageCache();
+  if (decreased) {
+    invokeBackend("notify_usage_decrease", { profileName: usage.profileName, previous: baseline, current: usage.primaryLeft })
+      .catch(function (error) { console.warn("quota notification failed", error); });
+  }
   if (autoFiveHourScheduler && !(options && options.fiveHourResult)) {
     var observedProfile = getProfileByName(usage.profileName);
     if (observedProfile) autoFiveHourScheduler.observe(observedProfile, usage);
@@ -2104,6 +2224,7 @@ function applyProfileUsage(usage, options) {
     profiles[i].reset = usage.reset || profiles[i].reset;
     break;
   }
+  updateNativeTray();
   if (!shouldRender) return;
   renderProfiles();
   saveProfileSnapshot();
@@ -2122,6 +2243,7 @@ function clearProfileUsage(profileName) {
     profiles[i].reset = "-";
     break;
   }
+  updateNativeTray();
   renderProfiles();
   saveProfileSnapshot();
   syncFloatingBar();
@@ -2258,7 +2380,7 @@ function initializeAutoFiveHour() {
       catch (error) { console.warn("save auto five-hour state failed", error); }
     },
     profiles: function () { return profiles; },
-    canRun: function () { return !profileSwitchRunning && !fiveHourRequestRunning && !usageRefreshRunning && !manualFiveHourConfirmationPending && !confirmDialogOpen && !loginWatchTimer; },
+    canRun: function () { return !profileSwitchRunning && !fiveHourRequestRunning && !usageRefreshRunning && usageRequests.size === 0 && !manualFiveHourConfirmationPending && !confirmDialogOpen && !loginWatchTimer; },
     run: function (profile) { return runFiveHourRequest(profile.name, crypto.randomUUID(), true); },
     log: function (stage, profile, details) {
       invokeBackend("log_five_hour_event", { requestId: sessionId, profileName: profile.name, stage: stage, details: details })
@@ -2279,20 +2401,50 @@ function setAutoFiveHourEnabled(enabled) {
   if (autoFiveHourScheduler) autoFiveHourScheduler.setEnabled(autoFiveHourEnabled);
   if (autoFiveHourEnabled) refreshAllProfileUsage(true, { silent: true });
 }
+function requestProfileUsage(profileName) {
+  if (usageRequests.has(profileName)) return usageRequests.get(profileName);
+  var request = invokeBackend("refresh_profile_usage", { profileName: profileName })
+    .finally(function () { usageRequests.delete(profileName); });
+  usageRequests.set(profileName, request);
+  return request;
+}
+
 function refreshOneProfileUsage(profileName, options) {
   if (!profileName) return Promise.resolve();
   var silent = options && options.silent;
+  var pulseMonitor = !!(options && options.pulseMonitor);
   if (!silent) setStatus("Refreshing usage: " + profileName + "...");
-  return invokeBackend("refresh_profile_usage", { profileName: profileName })
+  return requestProfileUsage(profileName)
     .then(function (usage) {
       applyProfileUsage(usage);
+      if (pulseMonitor) pulseProfileMonitor(profileName);
       if (!silent) setStatus("Usage refreshed: " + profileName);
       return usage;
     })
     .catch(function (error) {
       console.warn("refresh_profile_usage failed", profileName, error);
+      if (pulseMonitor) pulseProfileMonitor(profileName);
       if (!silent) setStatus("Usage refresh skipped: " + profileName);
     });
+}
+
+function pulseProfileMonitor(profileName) {
+  var profile = profiles.find(function (item) { return item.name === profileName; });
+  if (!profile || !isProfileMonitored(profileName) || typeof els === "undefined" || !els.profileList) return;
+  var cards = els.profileList.querySelectorAll(".profile-card");
+  for (var i = 0; i < cards.length; i += 1) {
+    if (cards[i].getAttribute("data-profile") !== profileName) continue;
+    var badge = cards[i].querySelector(".profile-monitor-button");
+    if (!badge) return;
+    badge.classList.remove("active-refresh-pulse");
+    // Force a reflow so consecutive refreshes always restart the one-second pulse.
+    void badge.offsetWidth;
+    badge.classList.add("active-refresh-pulse");
+    window.setTimeout(function () {
+      badge.classList.remove("active-refresh-pulse");
+    }, 1000);
+    return;
+  }
 }
 
 function refreshAllProfileUsage(force, options) {
@@ -2306,7 +2458,9 @@ function refreshAllProfileUsage(force, options) {
   var runId = usageRefreshRunId + 1;
   usageRefreshRunId = runId;
   if (!silent) setStatus("Refreshing usage for all profiles...");
-  var queue = profiles.slice().sort(function (left, right) {
+  var queue = profiles.filter(function (profile) {
+    return !(options && options.unmonitoredOnly && isProfileMonitored(profile.name));
+  }).sort(function (left, right) {
     return Number(!!right.active) - Number(!!left.active);
   }).map(function (profile) {
     return profile.name;
@@ -2333,7 +2487,11 @@ function refreshAllProfileUsage(force, options) {
       }
       var name = queue.shift();
       window.setTimeout(function () {
-        invokeBackend("refresh_profile_usage", { profileName: name }).then(function (usage) {
+        if (options && options.unmonitoredOnly && isProfileMonitored(name)) {
+          next();
+          return;
+        }
+        requestProfileUsage(name).then(function (usage) {
           if (usage && runId === usageRefreshRunId) {
             applyProfileUsage(usage);
             refreshed += 1;
@@ -2357,8 +2515,16 @@ function refreshAllProfileUsage(force, options) {
 function startUsageRefreshTimer() {
   if (isMockMode || usageRefreshTimer) return;
   usageRefreshTimer = window.setInterval(function () {
-    refreshAllProfileUsage(true, { silent: true });
+    if (!profileSwitchRunning && !loginWatchTimer) refreshAllProfileUsage(true, { silent: true, unmonitoredOnly: true });
   }, 60 * 1000);
+  monitoredUsageRefreshTimer = window.setInterval(function () {
+    if (profileSwitchRunning || loginWatchTimer) return;
+    profiles.forEach(function (profile) {
+      if (isProfileMonitored(profile.name) && !usageRequests.has(profile.name)) {
+        refreshOneProfileUsage(profile.name, { silent: true, pulseMonitor: true });
+      }
+    });
+  }, 10 * 1000);
 }
 
 function updateNativeTray() {
@@ -2368,7 +2534,8 @@ function updateNativeTray() {
     profiles: profiles.map(function (profile) {
       return {
         name: profile.name,
-        active: profile.active
+        active: profile.active,
+        primaryLeft: typeof profile.primaryLeft === "number" && Number.isFinite(profile.primaryLeft) ? profile.primaryLeft : null
       };
     })
   }).catch(function (error) {
@@ -2397,13 +2564,15 @@ function showDetachedSidePanel(title, bodyHtml, deferOpen) {
   if (sideMode !== "store") els.sideBody.style.width = "";
   els.sideBody.innerHTML = bodyHtml;
   els.sidePanel.setAttribute("aria-hidden", "false");
+  els.sidePanel.inert = false;
   sideOpen = true;
   syncAdminWorkspaceState(true);
   syncTauriWindowSize(getLayoutWindowWidth());
   updateProfileHintVisibility();
   if (!deferOpen) {
     window.requestAnimationFrame(function () {
-      els.appShell.classList.add("panel-open");
+      if (sideOpen) els.appShell.classList.add("panel-open");
+      resetRootScroll();
     });
   }
   setStatus(title + " panel opened.");
@@ -2706,7 +2875,6 @@ function renderMore() {
   els.sideControls.innerHTML = "";
   var bodyHtml =
     '<section class="sidebar-actions">' +
-    '<button data-more-action="save-current">' + escapeHtml(t("saveCurrent")) + "</button>" +
     '<button data-more-action="toggle-auto-five-hour" aria-pressed="' + autoFiveHourEnabled + '" title="' + escapeHtml(t("autoFiveHourHint")) + '">' + escapeHtml(t("autoFiveHour")) + (currentLanguage === "zh-cn" ? "：" : ": ") + escapeHtml(t(autoFiveHourEnabled ? "on" : "off")) + "</button>" +
     '<button data-more-action="toggle-sync-local-projects" aria-pressed="' + syncLocalProjectsEnabled +
     '" title="' + escapeHtml(t("syncLocalProjectsHint")) + '"' + (syncLocalProjectsSettingBusy ? " disabled" : "") + '>' +
@@ -2866,7 +3034,7 @@ window.addEventListener("message", function (event) {
 });
 
 function switchProfile(name, fromTray) {
-  if (profileSwitchRunning) return;
+  if (profileSwitchRunning || loginWatchTimer) return;
   if (!name) {
     setStatus("No profile selected.");
     return;
@@ -2932,6 +3100,7 @@ function startLoginWatch() {
           loginStableCount = 1;
         }
         if (loginStableCount < 2) return;
+        loginWatchRunId += 1;
         if (loginWatchTimer) {
           window.clearInterval(loginWatchTimer);
           loginWatchTimer = null;
@@ -2963,14 +3132,16 @@ function startLoginWatch() {
 }
 
 function loginNewAccount() {
+  if (profileSwitchRunning || loginWatchTimer) return;
   showConfirmDialog(
     t("newProfileLoginTitle"),
-    t("newProfileLoginMessage")
-  ).then(function (confirmed) {
-    if (!confirmed) return;
+    t("newProfileLoginMessage"),
+    { defaultBrowser: true }
+  ).then(function (choice) {
+    if (!choice.confirmed) return;
     runBackendAction(
       "login_new_account",
-      {},
+      { defaultBrowser: choice.defaultBrowser },
       "Preparing new login flow...",
       "Login flow started."
     ).then(function () {
@@ -3022,6 +3193,9 @@ document.getElementById("deleteBtn").onclick = function () {
       "Deleted profile: " + profile.name
     ).then(function () {
       delete usageCache[profile.name];
+      delete profileMonitors[profile.name];
+      monitorBaselines.delete(profile.name);
+      window.localStorage.setItem("codex-switch-profile-monitors", JSON.stringify(profileMonitors));
       closeSide();
       showToast("Deleted " + profile.name);
     });
@@ -3191,21 +3365,6 @@ els.sideBody.onclick = function (event) {
     return;
   }
   runAfterSideClosed(function () {
-  if (action === "save-current") {
-    runBackendAction(
-      "save_current_as_new",
-      { profileName: null },
-      "Saving current config...",
-      "Current config saved."
-    ).then(function (snapshot) {
-      var active = snapshot && snapshot.active ? snapshot.active : "profile";
-      selectedName = active;
-      selectedVisualName = active;
-      scheduleSelectionClear();
-      showToast("Saved " + active);
-      refreshOneProfileUsage(active);
-    });
-  }
   if (action === "open-app") {
     runBackendAction("open_chatgpt_codex", {}, "Opening ChatGPT/Codex...", "Opened ChatGPT/Codex.");
   }
@@ -3321,6 +3480,10 @@ function listenNativeTray() {
 
 function listenPanelOpenState() {
   if (!window.__TAURI__ || !window.__TAURI__.event || !window.__TAURI__.event.listen) return;
+  window.__TAURI__.event.listen("main-window-revealed", function () {
+    resetRootScroll();
+    window.requestAnimationFrame(resetRootScroll);
+  }).catch(function (error) { console.warn("main-window-revealed listen failed", error); });
   window.__TAURI__.event.listen("side-panel-content", function (event) {
     var payload = event.payload || {};
     els.sideTitle.textContent = payload.title || "Panel";
@@ -3351,6 +3514,7 @@ Promise.all([loadAppSettings(), loadAppVersion()]).then(function () {
   });
 }).then(function () {
   initializeAutoFiveHour();
+  usageActivityTimer = window.setInterval(updateUsageActivityDots, 1000);
   startUsageRefreshTimer();
   refreshAllProfileUsage(false, { silent: true });
   return initializeCloudBase();
