@@ -12,6 +12,7 @@ test('rapid switch requests cannot overlap, and errors release the switch guard'
     const calls = [];
     const ctx = {
       profileSwitchRunning: false,
+      loginWatchTimer: null,
       fiveHourConfirmedProfiles: new Set(),
       scheduleSelectionClear() {}, renderProfiles() {}, showToast() {}, setStatus() {},
       runBackendAction(command, args) {
@@ -34,4 +35,14 @@ test('rapid switch requests cannot overlap, and errors release the switch guard'
     finish(failure ? new Error('failed') : {});
     await new Promise(resolve => setImmediate(resolve));
   }
+});
+
+test('an active new-account login blocks switching an existing profile', () => {
+  let invoked = false;
+  const ctx = vm.createContext({ profileSwitchRunning: false, loginWatchTimer: 1,
+    runBackendAction() { invoked = true; }
+  });
+  vm.runInContext(switchFunction, ctx);
+  ctx.switchProfile('A', true);
+  assert.equal(invoked, false);
 });

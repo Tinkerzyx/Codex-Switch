@@ -14,7 +14,11 @@ pub(crate) fn private_dir(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+        // Avoid a mutating filesystem operation on every settings/profile read.
+        // Documents privacy checks can stall chmod even when the mode is right.
+        if fs::metadata(path)?.permissions().mode() & 0o7777 != 0o700 {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+        }
     }
     Ok(())
 }

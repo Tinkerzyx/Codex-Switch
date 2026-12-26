@@ -138,6 +138,7 @@ small {
   pointer-events: none;
   overscroll-behavior: contain;
   will-change: transform;
+  visibility: hidden;
 }
 
 .app-shell.single-mode .side-panel {
@@ -172,6 +173,7 @@ small {
 }
 
 .app-shell.panel-open .side-panel {
+  visibility: visible;
   pointer-events: auto;
   transform: translateX(0);
 }
@@ -251,6 +253,21 @@ small {
   height: 34px;
   background: transparent;
   cursor: default;
+}
+
+#defaultBrowserOption:not([hidden]) {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 12px 0;
+  font-size: 13px;
+}
+
+#defaultBrowserLogin {
+  flex: 0 0 auto;
+  width: 16px;
+  height: 16px;
+  margin: 1px 0 0;
 }
 
 .window-actions {
@@ -581,7 +598,8 @@ small {
   min-width: 0;
 }
 
-.profile-config-button {
+.profile-config-button,
+.profile-monitor-button {
   width: 25px;
   height: 25px;
   min-height: 25px;
@@ -589,6 +607,9 @@ small {
   border-radius: 999px;
   flex: 0 0 auto;
 }
+
+.profile-monitor-button { color: var(--muted); }
+.profile-monitor-button.enabled { color: #1e57bd; background: var(--accent-soft); }
 
 .profile-config-button img {
   width: 16px;
@@ -609,6 +630,22 @@ small {
   font-weight: 800;
   line-height: 1;
   white-space: nowrap;
+}
+
+.profile-monitor-button.enabled.active-refresh-pulse {
+  animation: profile-active-refresh-pulse 1s ease-in-out 1;
+  will-change: background-color;
+}
+
+@keyframes profile-active-refresh-pulse {
+  0%,
+  100% {
+    background-color: var(--accent-soft);
+  }
+
+  50% {
+    background-color: #f6d6e0;
+  }
 }
 
 .profile-lines {
@@ -700,6 +737,20 @@ small {
   gap: 5px;
   overflow: visible;
 }
+
+.usage-activity-dot {
+  display: inline-block;
+  flex: 0 0 6px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #4b8ee8;
+}
+
+.usage-activity-dot.green { background: #23a768; }
+.usage-activity-dot.yellow { background: #deb12b; }
+.usage-activity-dot.blue { background: #4b8ee8; }
+.usage-activity-dot.gray { background: #a0a8b4; }
 
 .usage-row .usage-value-separator {
   color: var(--muted);

@@ -25,6 +25,8 @@ use tauri::{
     Emitter, LogicalSize, Manager, PhysicalPosition, State, WebviewUrl, WebviewWindowBuilder,
 };
 use uuid::Uuid;
+#[cfg(not(target_os = "macos"))]
+use tauri_plugin_notification::NotificationExt;
 
 mod cloudbase;
 mod commands;
@@ -74,6 +76,7 @@ struct RuntimeState {
 
 #[derive(Default)]
 struct ManagedLoginRuntime {
+    default_browser: bool,
     run_id: Option<String>,
     login_id: Option<String>,
     process_id: Option<u32>,
@@ -87,6 +90,7 @@ struct ManagedLoginRuntime {
     preparing_current: bool,
     rollback_started: bool,
     profile_saved: bool,
+    saving_profile: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -265,9 +269,12 @@ struct DeliverySyncResult {
 }
 
 #[derive(Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
 struct TrayProfile {
     name: String,
     active: bool,
+    #[serde(default)]
+    primary_left: Option<f64>,
 }
 
 #[derive(Serialize, Clone)]
@@ -3355,10 +3362,18 @@ fn open_managed_login_window(
 
 fn prepare_current_for_new_login(run_id: &str) -> Result<String, String> {
     let stop_message = hard_stop_codex_app()?;
-    let db = match load_db() {
+    let mut db = match load_db() {
         Ok(db) => db,
         Err(error) => return Err(error),
     };
+    if db.active.is_none() && current_files_complete() {
+        let session = session_from_auth(&current_file(AUTH_FILE));
+        let base = session.name.or(session.email).or(session.account_id)
+            .unwrap_or_else(|| format!("Codex_Profile_{}", now_stamp()));
+        let name = unique_profile_name(&base)?;
+        save_current_to_profile(&name)?;
+        db = load_db()?;
+    }
     let previous_active = db.active.clone();
     let mut saved_message = "No active profile was saved.".to_string();
     if let Some(active_name) = previous_active.as_deref() {
@@ -3506,6 +3521,12 @@ fn cancel_managed_login(
         thread::sleep(Duration::from_millis(100));
     }
 
+    let desktop_login = managed_login.lock().ok().is_some_and(|login| login.default_browser);
+    if desktop_login && login_recovery_path().exists() {
+        // Stop the login desktop before restoring files; otherwise it can write
+        // the just-cancelled session back over the recovered account.
+        hard_stop_codex_app()?;
+    }
     let restored = match restore_pending_login_recovery() {
         Ok(restored) => restored,
         Err(error) => {
@@ -3718,19 +3739,16 @@ fn build_tray_menu(
         .get_webview_window("main")
         .and_then(|window| window.is_visible().ok())
         .unwrap_or(false);
-    let toggle_label = if window_visible {
-        "Hide window"
-    } else {
-        "Show window"
-    };
-
     menu.append(&MenuItem::with_id(
         app,
-        "tray_toggle_window",
-        toggle_label,
+        "tray_show_window",
+        "Show window",
         true,
         None::<&str>,
     )?)?;
+    if window_visible {
+        menu.append(&MenuItem::with_id(app, "tray_hide_window", "Hide window", true, None::<&str>)?)?;
+    }
     menu.append(&MenuItem::with_id(
         app,
         "tray_login",
@@ -3777,6 +3795,7 @@ fn build_tray_menu(
     Ok(menu)
 }
 
+#[cfg(not(target_os = "macos"))]
 fn ensure_window_on_available_monitor(window: &tauri::WebviewWindow) {
     let Ok(monitors) = window.available_monitors() else {
         return;
@@ -3843,6 +3862,51 @@ fn ensure_window_on_available_monitor(window: &tauri::WebviewWindow) {
 }
 
 fn show_main_window(app: &tauri::AppHandle) {
+    append_diagnostic_log("main show requested");
+    #[cfg(target_os = "macos")]
+    {
+        let handle = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            if let Some(window) = handle.get_webview_window("main") {
+                if let Ok(cursor) = window.cursor_position() {
+                    if let Ok(Some(monitor)) = window.monitor_from_point(cursor.x, cursor.y) {
+                        if let Ok(size) = window.outer_size() {
+                            let position = monitor.position();
+                            let screen = monitor.size();
+                            let _ = window.set_position(PhysicalPosition::new(
+                                position.x + (i64::from(screen.width) - i64::from(size.width)).max(0) as i32 / 2,
+                                position.y + (i64::from(screen.height) - i64::from(size.height)).max(0) as i32 / 2,
+                            ));
+                        }
+                    }
+                }
+                if let Err(error) = platform::reveal_main_window(&window) {
+                    append_diagnostic_log(&format!("main window reveal failed: {error}"));
+                }
+                let _ = window.emit("main-window-revealed", ());
+                let delayed_app = handle.clone();
+                thread::spawn(move || {
+                    // The status menu must finish dismissing before the final
+                    // activation; do not repeat if the user has since hidden it.
+                    thread::sleep(Duration::from_millis(180));
+                    let main_app = delayed_app.clone();
+                    let _ = delayed_app.run_on_main_thread(move || {
+                        if let Some(window) = main_app.get_webview_window("main") {
+                            if window.is_visible().unwrap_or(false) {
+                                if let Err(error) = platform::reveal_main_window(&window) {
+                                    append_diagnostic_log(&format!("deferred main reveal failed: {error}"));
+                                }
+                            }
+                        }
+                    });
+                });
+            }
+            let _ = refresh_tray_menu(&handle);
+        });
+        return;
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
         let _ = window.unminimize();
@@ -3862,9 +3926,11 @@ fn show_main_window(app: &tauri::AppHandle) {
         });
     }
     let _ = refresh_tray_menu(app);
+    }
 }
 
 fn hide_main_window(app: &tauri::AppHandle) {
+    append_diagnostic_log("main hide requested");
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.hide();
     }
@@ -3877,7 +3943,9 @@ fn toggle_main_window(app: &tauri::AppHandle) {
         .get_webview_window("main")
         .and_then(|window| window.is_visible().ok())
         .unwrap_or(false);
-    if visible {
+    let minimized = app.get_webview_window("main")
+        .and_then(|window| window.is_minimized().ok()).unwrap_or(false);
+    if visible && !minimized {
         hide_main_window(app);
     } else {
         show_main_window(app);
@@ -3910,11 +3978,40 @@ fn refresh_tray_menu(app: &tauri::AppHandle) -> Result<(), String> {
         .lock()
         .map_err(|_| "tray profile cache is locked.".to_string())?
         .clone();
+    #[cfg(not(target_os = "macos"))]
     let menu = build_tray_menu(app, &profiles).map_err(|error| error.to_string())?;
     let tray = app
         .tray_by_id(TRAY_ID)
         .ok_or_else(|| "tray icon not found".to_string())?;
-    tray.set_menu(Some(menu)).map_err(|error| error.to_string())
+    #[cfg(target_os = "macos")]
+    {
+        let title = profiles.iter().find(|profile| profile.active)
+            .and_then(|profile| profile.primary_left)
+            .filter(|left| left.is_finite())
+            .map(|left| format!("{:.0}%", left.clamp(0.0, 100.0)))
+            .unwrap_or_else(|| "--%".to_string());
+        tray.set_title(Some(title)).map_err(|error| error.to_string())?;
+    }
+    #[cfg(not(target_os = "macos"))]
+    tray.set_menu(Some(menu)).map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn show_tray_context_menu(app: &tauri::AppHandle) {
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        use tauri::menu::ContextMenu;
+        let profiles = handle.state::<RuntimeState>().tray_profiles.lock()
+            .map(|profiles| profiles.clone()).unwrap_or_default();
+        if let (Ok(menu), Some(window)) = (build_tray_menu(&handle, &profiles), handle.get_webview_window("main")) {
+            // Keep the menu local until tracking finishes. Never attach it to
+            // NSStatusItem: newer macOS otherwise intercepts left clicks too.
+            if let Err(error) = menu.popup(window.as_ref().window()) {
+                append_diagnostic_log(&format!("tray context menu failed: {error}"));
+            }
+        }
+    });
 }
 
 fn floating_bar_enabled(app: &tauri::AppHandle) -> bool {
@@ -4214,15 +4311,19 @@ fn hide_side_panel(_app: tauri::AppHandle, _base_width: f64) -> Result<CommandRe
 }
 
 #[tauri::command]
-fn list_profiles(state: State<'_, RuntimeState>) -> Result<AppSnapshot, String> {
-    app_snapshot(Some(state))
+async fn list_profiles(app: tauri::AppHandle) -> Result<AppSnapshot, String> {
+    tauri::async_runtime::spawn_blocking(move || app_snapshot(Some(app.state::<RuntimeState>())))
+        .await.map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
-fn get_app_settings() -> Result<AppSettings, String> {
-    let _guard = APP_SETTINGS_LOCK
-        .lock()
-        .map_err(|_| "App settings are locked.")?;
+async fn get_app_settings() -> Result<AppSettings, String> {
+    tauri::async_runtime::spawn_blocking(read_app_settings)
+        .await.map_err(|error| error.to_string())?
+}
+
+fn read_app_settings() -> Result<AppSettings, String> {
+    let _guard = APP_SETTINGS_LOCK.lock().map_err(|_| "App settings are locked.")?;
     load_settings()
 }
 
@@ -4778,6 +4879,12 @@ async fn switch_profile(
     let requested_profile = profile_name.clone();
     let switch_result = tauri::async_runtime::spawn_blocking(move || {
         let runtime = worker_app.state::<RuntimeState>();
+        {
+            let login = runtime.managed_login.lock().map_err(|_| "Login state unavailable")?;
+            if login.run_id.is_some() && !login.terminal {
+                return Err("Finish or cancel the active login before switching profiles.".into());
+            }
+        }
         // Switching must not overlap usage auth writeback or isolated CLI probes.
         append_diagnostic_log(&format!(
             "profile switch waiting for account operation lock target={requested_profile}"
@@ -4805,7 +4912,7 @@ async fn switch_profile(
             target_profile: requested_profile,
             stage: "requested".to_string(),
             started_at: Utc::now().to_rfc3339(),
-            sync_local_projects: get_app_settings()
+            sync_local_projects: read_app_settings()
                 .map(|settings| settings.sync_local_projects)
                 .unwrap_or_else(|error| {
                     append_diagnostic_log(&format!("project sync settings unavailable: {error}"));
@@ -4855,10 +4962,67 @@ async fn switch_profile(
     app_snapshot(Some(app.state::<RuntimeState>()))
 }
 
+fn start_desktop_browser_login(
+    app: tauri::AppHandle,
+    run_id: String,
+    managed_login: Arc<Mutex<ManagedLoginRuntime>>,
+) {
+    thread::spawn(move || {
+        let result = (|| -> Result<(), String> {
+            {
+                let mut login = managed_login.lock().map_err(|_| "Login state unavailable")?;
+                if login.run_id.as_deref() != Some(&run_id) || login.terminal { return Ok(()); }
+                login.preparing_current = true;
+                login.message = "Saving the current profile and preparing desktop browser login...".into();
+            }
+            let original_signature = core::auth_files::signature(&codex_dir()).ok();
+            let prepared = prepare_current_for_new_login(&run_id);
+            if let Ok(mut login) = managed_login.lock() { login.preparing_current = false; }
+            prepared?;
+            {
+                let login = managed_login.lock().map_err(|_| "Login state unavailable")?;
+                if login.run_id.as_deref() != Some(&run_id) || login.terminal { return Ok(()); }
+                start_codex_app(&app.state::<RuntimeState>())?;
+            }
+            let started = std::time::Instant::now();
+            let mut previous_signature = None;
+            loop {
+                thread::sleep(Duration::from_secs(1));
+                let mut login = managed_login.lock().map_err(|_| "Login state unavailable")?;
+                if login.run_id.as_deref() != Some(&run_id) || login.terminal || login.profile_saved { return Ok(()); }
+                if started.elapsed() > Duration::from_secs(20 * 60) {
+                    return Err("Default-browser login timed out after 20 minutes.".into());
+                }
+                let state = current_login_state();
+                let stable = state.ready && state.signature.is_some()
+                    && state.signature != original_signature
+                    && state.signature == previous_signature;
+                previous_signature = state.signature;
+                login.completed = stable;
+                login.web_session_finished = stable;
+                login.message = if stable {
+                    "Desktop login confirmed. Saving the new account profile...".into()
+                } else {
+                    "Sign in from the Codex desktop app using your default browser. Waiting for valid new credentials...".into()
+                };
+            }
+        })();
+        if let Err(error) = result {
+            if !login_recovery_path().exists() {
+                // Preparation may fail after stopping the desktop but before a
+                // recovery journal exists. Bring the unchanged session back.
+                let _ = start_codex_app(&app.state::<RuntimeState>());
+            }
+            let _ = cancel_managed_login(&app, &managed_login, &run_id, &error, true, true);
+        }
+    });
+}
+
 #[tauri::command]
 async fn login_new_account(
     app: tauri::AppHandle,
     state: State<'_, RuntimeState>,
+    default_browser: Option<bool>,
 ) -> Result<CommandResult, String> {
     core::auth_files::check_store(&codex_dir())?;
     let run_id = Uuid::new_v4().simple().to_string();
@@ -4867,11 +5031,19 @@ async fn login_new_account(
             .managed_login
             .lock()
             .map_err(|_| "Managed login state is unavailable.".to_string())?;
+        if login.run_id.is_some() && !login.terminal {
+            return Err("A login flow is already active. Finish or cancel it first.".into());
+        }
         *login = ManagedLoginRuntime {
+            default_browser: default_browser.unwrap_or(false),
             run_id: Some(run_id.clone()),
             message: "Opening the ChatGPT sign-in session...".to_string(),
             ..ManagedLoginRuntime::default()
         };
+    }
+    if default_browser.unwrap_or(false) {
+        start_desktop_browser_login(app, run_id, Arc::clone(&state.managed_login));
+        return Ok(CommandResult::ok("Preparing Codex for default-browser sign-in. Follow the sign-in flow in the desktop app."));
     }
     open_managed_login_window(
         &app,
@@ -4995,8 +5167,21 @@ fn finish_login_new_account(
     app: tauri::AppHandle,
     state: State<'_, RuntimeState>,
 ) -> Result<AppSnapshot, String> {
+    {
+        let mut login = state.managed_login.lock().map_err(|_| "Login state unavailable")?;
+        if login.run_id.is_none() || login.terminal || login.saving_profile {
+            return Err("No completed login is available to save, or saving is already in progress.".into());
+        }
+        if !login.completed || !login.web_session_finished {
+            return Err("Login credentials have not been confirmed yet.".into());
+        }
+        login.saving_profile = true;
+    }
     let result = (|| -> Result<AppSnapshot, String> {
-        let state_now = current_login_state();
+        let state_now = get_login_state(state.clone());
+        if state_now.terminal {
+            return Err("This login flow has already ended; no profile was saved.".into());
+        }
         if !state_now.ready {
             return Err(state_now.message);
         }
@@ -5032,6 +5217,7 @@ fn finish_login_new_account(
         if let Ok(mut login) = state.managed_login.lock() {
             login.terminal = true;
             login.profile_saved = true;
+            login.saving_profile = false;
             login.message = format!("New profile '{name}' was saved successfully.");
         }
         app_snapshot(Some(state.clone()))
@@ -5423,6 +5609,30 @@ fn get_floating_bar(app: tauri::AppHandle) -> FloatingBarPayload {
     floating_bar_payload(&app)
 }
 
+#[tauri::command]
+async fn prepare_usage_notifications(_app: tauri::AppHandle) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    return tauri::async_runtime::spawn_blocking(platform::macos_notifications::request_permission).await.map_err(|e| e.to_string())?;
+    #[cfg(not(target_os = "macos"))]
+    _app.notification().request_permission().map(|_| ()).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn notify_usage_decrease(_app: tauri::AppHandle, profile_name: String, previous: f64, current: f64) -> Result<(), String> {
+    if !previous.is_finite() || !current.is_finite() || current < 0.0 || previous > 100.0 || current >= previous {
+        return Err("Invalid quota decrease".into());
+    }
+    #[cfg(target_os = "macos")]
+    return tauri::async_runtime::spawn_blocking(move || platform::macos_notifications::send(
+        &format!("{} 额度正在走动", profile_name), &format!("五小时剩余额度：{}% → {}%", previous, current)
+    )).await.map_err(|e| e.to_string())?;
+    #[cfg(not(target_os = "macos"))]
+    _app.notification().builder()
+        .title(format!("{} 额度正在走动", profile_name))
+        .body(format!("五小时剩余额度：{}% → {}%", previous, current))
+        .show().map_err(|e| e.to_string())
+}
+
 pub fn run() {
     install_panic_reporter();
     configure_native_crash_dumps();
@@ -5447,7 +5657,10 @@ pub fn run() {
         return;
     }
 
-    let run_result = tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(windows)]
+    let builder = builder.plugin(tauri_plugin_notification::init());
+    let run_result = builder
         .manage(RuntimeState {
             launch_target: Mutex::new(find_shell_app()),
             tray_profiles: Mutex::new(Vec::new()),
@@ -5457,6 +5670,10 @@ pub fn run() {
             managed_login: Arc::new(Mutex::new(ManagedLoginRuntime::default())),
         })
         .setup(move |app| {
+            #[cfg(target_os = "macos")]
+            platform::macos_notifications::initialize();
+            #[cfg(target_os = "macos")]
+            app.set_activation_policy(tauri::ActivationPolicy::Accessory);
             match restore_pending_login_recovery() {
                 Ok(Some(_record)) => {
                     schedule_web_session_cleanup(app.handle().clone());
@@ -5501,23 +5718,45 @@ pub fn run() {
                 #[cfg(target_os = "macos")]
                 thread::sleep(Duration::from_secs(6 * 60 * 60));
             });
-            let menu = build_tray_menu(app.handle(), &[])?;
-            TrayIconBuilder::with_id(TRAY_ID)
+            let tray_builder = TrayIconBuilder::with_id(TRAY_ID)
                 .tooltip("Codex Switch")
                 .icon(APP_ICON)
-                .menu(&menu)
-                .show_menu_on_left_click(cfg!(target_os = "macos"))
+                .icon_as_template(cfg!(target_os = "macos"))
+                .show_menu_on_left_click(false);
+            #[cfg(not(target_os = "macos"))]
+            let tray_builder = tray_builder.menu(&build_tray_menu(app.handle(), &[])?);
+            tray_builder
                 .on_tray_icon_event(|tray, event| {
-                    if let TrayIconEvent::DoubleClick {
+                    if matches!(event, TrayIconEvent::Click { .. }) {
+                        append_diagnostic_log(&format!("tray mouse event: {event:?}"));
+                    }
+                    #[cfg(target_os = "macos")]
+                    if matches!(event, TrayIconEvent::Click {
+                        button: MouseButton::Right,
+                        button_state: tauri::tray::MouseButtonState::Down,
+                        ..
+                    }) {
+                        show_tray_context_menu(tray.app_handle());
+                        return;
+                    }
+                    #[cfg(target_os = "macos")]
+                    let toggle = matches!(event, TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: tauri::tray::MouseButtonState::Up,
+                        ..
+                    });
+                    #[cfg(not(target_os = "macos"))]
+                    let toggle = matches!(event, TrayIconEvent::DoubleClick {
                         button: MouseButton::Left,
                         ..
-                    } = event
-                    {
+                    });
+                    if toggle {
                         recover_floating_bar(tray.app_handle());
                         toggle_main_window(tray.app_handle());
                     }
                 })
                 .build(app)?;
+            refresh_tray_menu(app.handle())?;
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -5531,7 +5770,14 @@ pub fn run() {
         })
         .on_menu_event(|app, event| {
             let id = event.id().as_ref();
-            if id == "tray_toggle_window" {
+            if id.starts_with("tray_") {
+                append_diagnostic_log(&format!("tray menu event: {id}"));
+            }
+            if id == "tray_show_window" {
+                show_main_window(app);
+            } else if id == "tray_hide_window" {
+                hide_main_window(app);
+            } else if id == "tray_toggle_window" {
                 recover_floating_bar(app);
                 toggle_main_window(app);
             } else if id == "tray_login" {
@@ -5565,6 +5811,8 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            prepare_usage_notifications,
+            notify_usage_decrease,
             get_app_settings,
             get_app_version,
             commands::get_platform_info,

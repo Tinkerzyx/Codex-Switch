@@ -8,6 +8,8 @@ use std::{
 pub mod floating;
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(target_os = "macos")]
+pub(crate) mod macos_notifications;
 pub mod web_session;
 pub(crate) mod web_session_cleanup;
 #[cfg(windows)]
@@ -64,6 +66,11 @@ pub(crate) fn open_url(url: &str) -> Result<(), String> {
 }
 pub(crate) fn cli_command() -> Command {
     native::cli_command()
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn reveal_main_window(window: &tauri::WebviewWindow) -> Result<(), String> {
+    macos::reveal_main_window(window)
 }
 pub(crate) fn terminate_process(process_id: u32) {
     native::terminate_process(process_id)
