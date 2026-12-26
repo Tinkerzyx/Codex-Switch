@@ -1166,7 +1166,7 @@ fn auth_user_identity(auth: &Value) -> Option<String> {
         let token = auth["tokens"][field].as_str().unwrap_or_default();
         if let Some(payload) = decode_jwt_payload(token) {
             if let Some(user) = payload["https://api.openai.com/auth"]["chatgpt_user_id"].as_str() {
-                return Some(user.to_owned());
+                return (!user.trim().is_empty()).then(|| user.to_owned());
             }
         }
     }
@@ -1194,7 +1194,8 @@ fn auth_identities_match(actual: &Value, expected: &Value) -> bool {
     }
     match (auth_user_identity(actual), auth_user_identity(expected)) {
         (Some(actual_user), Some(expected_user)) => actual_user == expected_user,
-        _ => true,
+        (None, None) => true,
+        _ => false,
     }
 }
 
@@ -1216,6 +1217,10 @@ fn resolve_active_profile<'a>(
 
 fn actual_active_profile(db: &Db) -> Option<String> {
     let actual = read_auth_value(&current_file(AUTH_FILE))?;
+    active_for_auth(db, &actual)
+}
+
+fn active_for_auth(db: &Db, actual: &Value) -> Option<String> {
     let profiles: Vec<(&str, Value)> = db
         .profiles
         .keys()
@@ -1225,7 +1230,7 @@ fn actual_active_profile(db: &Db) -> Option<String> {
         .collect();
     resolve_active_profile(
         db.active.as_deref(),
-        &actual,
+        actual,
         profiles.iter().map(|(name, auth)| (*name, auth)),
     )
 }
@@ -1263,6 +1268,9 @@ fn copy_matching_auth(source: &Path, destination: &Path, expected: &str) -> Resu
     let stored: Value = serde_json::from_str(raw.trim_start_matches('\u{feff}'))
         .map_err(|error| error.to_string())?;
     validate_auth_account(&stored, expected)?;
+    if !auth_identities_match(&auth, &stored) {
+        return Err("Refused to copy credentials between different users.".into());
+    }
     replace_json_file(destination, &auth)
 }
 
@@ -1898,7 +1906,19 @@ fn refresh_profile_subscription(profile_name: &str) -> Result<Option<String>, St
     let raw = fs::read_to_string(&auth_path).map_err(|error| error.to_string())?;
     let mut auth: Value = serde_json::from_str(raw.trim_start_matches('\u{feff}'))
         .map_err(|error| format!("Failed to parse {}: {error}", auth_path.display()))?;
-    let previous_session = session_from_auth(&auth_path);
+    let previous_auth = auth.clone();
+    let current_path = current_file(AUTH_FILE);
+    let current_before = read_auth_value(&current_path);
+    let db = load_db()?;
+    let is_active = current_before.as_ref().is_some_and(|current| {
+        usage_matches_profile(current, &previous_auth, profile_name, || {
+            active_for_auth(&db, current)
+        })
+    });
+    if let Some(current) = current_before.as_ref().filter(|_| is_active) {
+        auth = current.clone();
+    }
+    let previous_session = session_from_auth_value(&previous_auth);
     let refresh_token = auth
         .get("tokens")
         .and_then(|tokens| tokens.get("refresh_token"))
@@ -1957,17 +1977,19 @@ fn refresh_profile_subscription(profile_name: &str) -> Result<Option<String>, St
         .as_deref()
         .ok_or("Cannot refresh a profile with no account identity.")?;
     validate_auth_account(&auth, expected)?;
+    if !auth_identities_match(&auth, &previous_auth)
+        || read_auth_value(&auth_path).as_ref() != Some(&previous_auth)
+    {
+        return Err("Profile changed during subscription refresh.".into());
+    }
     replace_json_file(&auth_path, &auth)?;
-
-    let db = load_db()?;
-    if db.active.as_deref() == Some(profile_name) {
-        let current_path = current_file(AUTH_FILE);
-        let current_session = session_from_auth(&current_path);
-        if previous_session.account_id.is_some()
-            && current_session.account_id == previous_session.account_id
-        {
-            replace_json_file(&current_path, &auth)?;
-        }
+    if is_active
+        && current_before.as_ref().is_some_and(|current| {
+            auth_identities_match(current, &auth)
+                && read_auth_value(&current_path).as_ref() == Some(current)
+        })
+    {
+        replace_json_file(&current_path, &auth)?;
     }
 
     Ok(session_from_auth(&auth_path).subscription_active_until)
@@ -2019,6 +2041,39 @@ fn refresh_profile_subscription_if_due(app: &tauri::AppHandle, profile_name: &st
     }
 }
 
+fn usage_matches_profile(
+    actual: &Value,
+    stored: &Value,
+    name: &str,
+    resolve: impl FnOnce() -> Option<String>,
+) -> bool {
+    can_use_desktop_auth(actual, stored) && resolve().as_deref() == Some(name)
+}
+
+fn can_use_desktop_auth(actual: &Value, stored: &Value) -> bool {
+    auth_identities_match(actual, stored)
+        && (auth_user_identity(actual).is_some() || actual == stored)
+}
+
+fn sync_usage_auth(
+    current: &Path,
+    profile: &Path,
+    actual: &Value,
+    stored: &Value,
+) -> Result<(), String> {
+    if actual == stored {
+        return Ok(());
+    }
+    if auth_user_identity(actual).is_none()
+        || !auth_identities_match(actual, stored)
+        || read_auth_value(current).as_ref() != Some(actual)
+        || read_auth_value(profile).as_ref() != Some(stored)
+    {
+        return Err("Credentials changed during usage query.".into());
+    }
+    replace_json_file(profile, actual)
+}
+
 fn usage_for_profile(app: &tauri::AppHandle, profile_name: &str) -> Result<ProfileUsage, String> {
     refresh_profile_subscription_if_due(app, profile_name);
     let stored_auth_path = profile_path(profile_name).join(AUTH_FILE);
@@ -2027,18 +2082,14 @@ fn usage_for_profile(app: &tauri::AppHandle, profile_name: &str) -> Result<Profi
         .as_ref()
         .and_then(|value| value.profiles.get(profile_name).cloned());
     let current_auth_path = current_file(AUTH_FILE);
-    let stored_session = session_from_auth(&stored_auth_path);
-    let use_current_auth = db.as_ref().and_then(|value| value.active.as_deref())
-        == Some(profile_name)
-        && current_auth_path.exists()
-        && stored_session.account_id.is_some()
-        && session_from_auth(&current_auth_path).account_id == stored_session.account_id;
-    let auth_path = if use_current_auth {
-        &current_auth_path
-    } else {
-        &stored_auth_path
-    };
-    let session = session_from_auth(&auth_path);
+    let stored = read_auth_value(&stored_auth_path).ok_or("Cannot read profile auth.json.")?;
+    // Query the same snapshot that resolved the active profile, even if Codex switches.
+    let desktop = read_auth_value(&current_auth_path).filter(|actual| {
+        usage_matches_profile(actual, &stored, profile_name, || {
+            db.as_ref().and_then(|db| active_for_auth(db, actual))
+        })
+    });
+    let session = session_from_auth_value(desktop.as_ref().unwrap_or(&stored));
     let expires_at = meta
         .as_ref()
         .and_then(|item| item.subscription_active_until.clone())
@@ -2057,14 +2108,12 @@ fn usage_for_profile(app: &tauri::AppHandle, profile_name: &str) -> Result<Profi
         }
     };
 
-    if use_current_auth {
-        if let Some(expected) = stored_session.account_id.as_deref() {
-            if let Err(error) = copy_matching_auth(&current_auth_path, &stored_auth_path, expected)
-            {
-                append_diagnostic_log(&format!(
-                    "usage auth sync blocked profile={profile_name}: {error}"
-                ));
-            }
+    if let Some(actual) = desktop.as_ref() {
+        if let Err(error) = sync_usage_auth(&current_auth_path, &stored_auth_path, actual, &stored)
+        {
+            append_diagnostic_log(&format!(
+                "usage auth sync blocked profile={profile_name}: {error}"
+            ));
         }
     }
 
@@ -2374,7 +2423,9 @@ fn run_isolated_five_hour_probe(
     expected_account_id: &str,
     trace: &FiveHourTrace,
 ) -> Result<String, String> {
-    let account_hash = format!("{:x}", Sha256::digest(expected_account_id.as_bytes()));
+    let owner = project_renderer_owner(&profile_path(profile_name).join(AUTH_FILE))
+        .unwrap_or_else(|_| format!("{expected_account_id}:{profile_name}"));
+    let account_hash = format!("{:x}", Sha256::digest(owner.as_bytes()));
     let probe_dir = locate_data_dir()
         .join("five-hour-probes")
         .join(&account_hash[..24]);
@@ -2383,27 +2434,17 @@ fn run_isolated_five_hour_probe(
     let mut cleanup_succeeded = false;
     let result = (|| -> Result<String, String> {
         let source_auth = profile_path(profile_name).join(AUTH_FILE);
-        let db = load_db()?;
-        let selected_account_is_active = db.active.as_deref().is_some_and(|active| {
-            session_from_auth(&profile_path(active).join(AUTH_FILE))
-                .account_id
-                .as_deref()
-                == Some(expected_account_id)
-        });
-        let desktop_auth = current_file(AUTH_FILE);
-        let use_desktop_auth = selected_account_is_active
-            && session_from_auth(&desktop_auth).account_id.as_deref() == Some(expected_account_id);
-        let copy_source = if use_desktop_auth {
-            &desktop_auth
-        } else {
-            &source_auth
-        };
+        let stored = read_auth_value(&source_auth).ok_or("Cannot read profile auth.json.")?;
+        let desktop = read_auth_value(&current_file(AUTH_FILE))
+            .filter(|actual| can_use_desktop_auth(actual, &stored));
+        let selected_account_is_active = desktop.is_some();
+
         let probe_auth = probe_dir.join(AUTH_FILE);
-        fs::copy(copy_source, &probe_auth)
+        replace_json_file(&probe_auth, desktop.as_ref().unwrap_or(&stored))
             .map_err(|error| format!("Failed to prepare isolated login: {error}"))?;
         let matches =
             session_from_auth(&probe_auth).account_id.as_deref() == Some(expected_account_id);
-        trace.log("isolated_auth_prepared", serde_json::json!({"accountMatches": matches, "isolatedHome": probe_dir, "selectedAccountActive": selected_account_is_active, "authSource": if use_desktop_auth { "desktop_read_only_copy" } else { "stored_profile_copy" }}));
+        trace.log("isolated_auth_prepared", serde_json::json!({"accountMatches": matches, "isolatedHome": probe_dir, "selectedAccountActive": selected_account_is_active, "authSource": if selected_account_is_active { "desktop_read_only_copy" } else { "stored_profile_copy" }}));
         if !matches {
             return Err("The isolated login does not match the selected account.".to_string());
         }
@@ -2536,14 +2577,11 @@ fn run_isolated_five_hour_probe(
             return Err("The isolated login no longer matches the selected account.".to_string());
         }
         let db = load_db()?;
-        let selected_account_is_active = db.active.as_deref().is_some_and(|active| {
-            session_from_auth(&profile_path(active).join(AUTH_FILE))
-                .account_id
-                .as_deref()
-                == Some(expected_account_id)
-        });
+        let selected_account_is_active = selected_account_is_active
+            || read_auth_value(&current_file(AUTH_FILE))
+                .is_some_and(|actual| auth_identities_match(&actual, &stored));
         if !db.profiles.contains_key(profile_name)
-            || session_from_auth(&source_auth).account_id.as_deref() != Some(expected_account_id)
+            || read_auth_value(&source_auth).as_ref() != Some(&stored)
         {
             return Err("The selected profile changed while the request was running.".to_string());
         }
@@ -4853,9 +4891,17 @@ fn restore_switch_projects(
 }
 
 fn resume_pending_switch(runtime: &RuntimeState) -> Result<bool, String> {
-    let Some(mut record) = load_switch_recovery()? else {
+    let Some(record) = load_switch_recovery()? else {
         return Ok(false);
     };
+    resume_switch_record(runtime, record)?;
+    Ok(true)
+}
+
+fn resume_switch_record(
+    runtime: &RuntimeState,
+    mut record: SwitchRecoveryRecord,
+) -> Result<(), String> {
     if !profile_files_complete(&record.target_profile) {
         return Err(format!(
             "Cannot recover profile switch because '{}' is incomplete.",
@@ -4950,13 +4996,36 @@ fn resume_pending_switch(runtime: &RuntimeState) -> Result<bool, String> {
     }
 
     thread::sleep(Duration::from_millis(500));
-    start_codex_app(runtime)?;
+    finish_switch(
+        || start_codex_app(runtime).map(|_| ()),
+        clear_switch_recovery,
+    )?;
     append_diagnostic_log(&format!(
         "profile switch completed target={}",
         record.target_profile
     ));
-    clear_switch_recovery()?;
-    Ok(true)
+    Ok(())
+}
+
+fn finish_switch(
+    start: impl FnOnce() -> Result<(), String>,
+    clear: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    start()?;
+    clear()
+}
+
+fn recover_before_switch(
+    pending: Option<SwitchRecoveryRecord>,
+    requested: &str,
+    resume: impl FnOnce(SwitchRecoveryRecord) -> Result<(), String>,
+) -> Result<bool, String> {
+    let Some(record) = pending else {
+        return Ok(false);
+    };
+    let same_target = record.target_profile == requested;
+    resume(record)?;
+    Ok(same_target)
 }
 
 #[tauri::command]
@@ -4969,7 +5038,10 @@ async fn switch_profile(
     let switch_result = tauri::async_runtime::spawn_blocking(move || {
         let runtime = worker_app.state::<RuntimeState>();
         {
-            let login = runtime.managed_login.lock().map_err(|_| "Login state unavailable")?;
+            let login = runtime
+                .managed_login
+                .lock()
+                .map_err(|_| "Login state unavailable")?;
             if login.run_id.is_some() && !login.terminal {
                 return Err("Finish or cancel the active login before switching profiles.".into());
             }
@@ -4985,6 +5057,12 @@ async fn switch_profile(
         append_diagnostic_log(&format!(
             "profile switch account operation lock acquired target={requested_profile}"
         ));
+        // Restored credentials alone do not imply that project sync and startup completed.
+        if recover_before_switch(load_switch_recovery()?, &requested_profile, |record| {
+            resume_switch_record(&runtime, record)
+        })? {
+            return Ok(());
+        }
         let mut db = load_db()?;
         if !db.profiles.contains_key(&requested_profile) {
             return Err(format!("Profile '{}' was not found.", requested_profile));
@@ -4998,7 +5076,6 @@ async fn switch_profile(
                 db.active = actual_active;
                 save_db(&db)?;
             }
-            clear_switch_recovery()?;
             return Ok(());
         }
 
@@ -6012,21 +6089,21 @@ mod tests {
         );
     }
 
+    fn workspace_auth(user: &str) -> Value {
+        use base64::Engine;
+        let payload = serde_json::json!({"https://api.openai.com/auth": {
+            "chatgpt_account_id": "shared-workspace", "chatgpt_user_id": user
+        }});
+        let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(payload.to_string());
+        serde_json::json!({"tokens": {
+            "account_id": "shared-workspace", "access_token": format!("e30.{encoded}.fixture")
+        }})
+    }
+
     #[test]
     fn workspace_members_with_different_user_identities_are_not_profile_aliases() {
-        use base64::Engine;
-        let auth = |user: &str| {
-            let payload = serde_json::json!({"https://api.openai.com/auth": {
-                "chatgpt_account_id": "shared-workspace", "chatgpt_user_id": user
-            }});
-            let encoded =
-                base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(payload.to_string());
-            serde_json::json!({"tokens": {
-                "account_id": "shared-workspace", "access_token": format!("e30.{encoded}.fixture")
-            }})
-        };
-        let first = auth("first-user");
-        let second = auth("second-user");
+        let first = workspace_auth("first-user");
+        let second = workspace_auth("second-user");
         assert!(!auth_identities_match(&first, &second));
         assert_eq!(
             resolve_active_profile(
@@ -6036,6 +6113,92 @@ mod tests {
             ),
             Some("first".into())
         );
+    }
+
+    #[test]
+    fn stale_hint_cannot_select_a_different_workspace_member_for_usage() {
+        let first = workspace_auth("a");
+        let second = workspace_auth("b");
+        let mut current = second.clone();
+        current["last_refresh"] = serde_json::json!("new");
+        let resolve =
+            || resolve_active_profile(Some("A"), &current, [("A", &first), ("B", &second)]);
+        assert!(!usage_matches_profile(&current, &first, "A", resolve));
+        assert!(usage_matches_profile(&current, &second, "B", resolve));
+        assert!(!usage_matches_profile(&current, &second, "B", || None));
+        let unknown = serde_json::json!({"tokens":{"account_id":"shared-workspace"}});
+        assert!(!usage_matches_profile(&unknown, &second, "B", resolve));
+    }
+
+    #[test]
+    fn usage_and_probe_reject_cross_user_and_inflight_changes() {
+        let dir = env::temp_dir().join(format!("csw-sync-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let desktop = dir.join("desktop.json");
+        let profile = dir.join("saved.json");
+        let a = workspace_auth("a");
+        let b = workspace_auth("b");
+        let mut fresh = a.clone();
+        fresh["last_refresh"] = serde_json::json!("new");
+        fs::write(&profile, a.to_string()).unwrap();
+        fs::write(&desktop, b.to_string()).unwrap();
+        assert!(sync_usage_auth(&desktop, &profile, &b, &a).is_err());
+        assert!(sync_usage_auth(&desktop, &profile, &fresh, &a).is_err());
+        assert!(save_five_hour_probe_auth(&profile, &desktop, "shared-workspace", false).is_err());
+        assert_eq!(fs::read_to_string(&profile).unwrap(), a.to_string());
+        fs::write(&desktop, fresh.to_string()).unwrap();
+        fs::write(&profile, b.to_string()).unwrap();
+        assert!(sync_usage_auth(&desktop, &profile, &fresh, &a).is_err());
+        assert_eq!(fs::read_to_string(&profile).unwrap(), b.to_string());
+        fs::write(&profile, a.to_string()).unwrap();
+        sync_usage_auth(&desktop, &profile, &fresh, &a).unwrap();
+        assert_eq!(read_auth_value(&profile), Some(fresh));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn retry_after_restore_keeps_journal_until_startup_succeeds() {
+        for stage in ["target-restored", "projects-checked"] {
+            let pending = SwitchRecoveryRecord {
+                from_profile: Some("A".into()),
+                target_profile: "B".into(),
+                stage: stage.into(),
+                started_at: String::new(),
+                sync_local_projects: true,
+                project_sync: None,
+            };
+            let mut cleared = false;
+            let failed = recover_before_switch(Some(pending.clone()), "B", |record| {
+                assert_eq!(record.stage, stage);
+                finish_switch(
+                    || Err("startup failed".into()),
+                    || {
+                        cleared = true;
+                        Ok(())
+                    },
+                )
+            });
+            assert_eq!(failed, Err("startup failed".into()));
+            assert!(!cleared);
+            assert!(recover_before_switch(Some(pending.clone()), "B", |record| {
+                assert_eq!(record.stage, stage);
+                finish_switch(
+                    || Ok(()),
+                    || {
+                        cleared = true;
+                        Ok(())
+                    },
+                )
+            })
+            .unwrap());
+            assert!(cleared);
+            assert!(
+                recover_before_switch(Some(pending.clone()), "C", |_| Err("failed".into()))
+                    .is_err()
+            );
+            assert!(!recover_before_switch(Some(pending), "C", |_| Ok(())).unwrap());
+        }
+        assert!(!recover_before_switch(None, "B", |_| panic!("no recovery expected")).unwrap());
     }
 
     #[test]
