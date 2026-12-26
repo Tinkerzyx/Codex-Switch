@@ -17,7 +17,9 @@ pub(crate) fn run_powershell(script: &str) -> Result<String, String> {
             "-ExecutionPolicy",
             "Bypass",
             "-Command",
-            script,
+            &format!(
+                "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false);\n{script}"
+            ),
         ])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
@@ -42,52 +44,48 @@ pub(super) fn data_dir() -> PathBuf {
         .join("Codex Switch")
 }
 
+const DESKTOP_APP_SCRIPT: &str = include_str!("windows/desktop-app.ps1");
+
+fn desktop_command(command: &str) -> Result<String, String> {
+    run_powershell(&format!("{DESKTOP_APP_SCRIPT}\n{command}"))
+}
+
 pub(super) fn find_app() -> Option<AppTarget> {
-    let script = r#"
-$apps = Get-StartApps -ErrorAction SilentlyContinue |
-  Where-Object {
-    ($_.Name -eq 'ChatGPT' -or $_.Name -eq 'Codex' -or $_.AppID -match '^OpenAI\.Codex_') -and
-    $_.Name -ne 'Codex Switch' -and $_.AppID -ne 'com.codexswitch.app'
-  } | Select-Object -First 1
-if ($apps) { "$($apps.Name)|shell:AppsFolder\$($apps.AppID)" }
-"#;
-    let raw = run_powershell(script).ok()?;
-    let (name, target) = raw.trim().split_once('|')?;
+    let raw = desktop_command(
+        "Get-CodexDesktopTargets | Select-Object -First 1 -Property name,target | ConvertTo-Json -Compress",
+    ).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&raw).ok()?;
     Some(AppTarget {
-        name: name.to_string(),
-        target: target.to_string(),
+        name: value.get("name")?.as_str()?.to_owned(),
+        target: value.get("target")?.as_str()?.to_owned(),
     })
 }
 
 pub(super) fn app_is_running() -> Result<bool, String> {
-    let raw = run_powershell(
-        "@(Get-Process -Name ChatGPT,Codex,codex -ErrorAction SilentlyContinue).Count",
-    )?;
-    raw.trim()
-        .parse::<u32>()
-        .map(|n| n != 0)
-        .map_err(|e| format!("Unable to verify Codex exit: {e}"))
+    let raw = desktop_command("@(Get-CodexDesktopProcesses).Count")?;
+    raw.parse::<u32>()
+        .map(|count| count != 0)
+        .map_err(|error| format!("Unable to verify Codex exit: {error}"))
 }
 
 pub(super) fn stop_app() -> Result<String, String> {
-    // Do not use /T: this switcher can itself be a descendant of Codex.
-    let script = r#"
-$taskkill = Join-Path $env:SystemRoot 'System32\taskkill.exe'
-& $taskkill /IM ChatGPT.exe /F | Out-Null
-& $taskkill /IM Codex.exe /F | Out-Null
-& $taskkill /IM codex.exe /F | Out-Null
-Start-Sleep -Milliseconds 200
-"#;
-    let _ = run_powershell(script);
-    if app_is_running()? {
-        return Err("Codex is still running; login files were not changed.".into());
-    }
-    Ok("Codex stopped. Main process count after: 0.".into())
+    desktop_command("Stop-CodexDesktop")
 }
 
 pub(super) fn start_app(app: &AppTarget) -> Result<String, String> {
-    open_path(Path::new(&app.target))?;
-    Ok(format!("App started: {} -> {}.", app.name, app.target))
+    let target = app.target.replace('\'', "''");
+    let raw = desktop_command(&format!("Start-CodexDesktop -Target '{target}'"))?;
+    let result: serde_json::Value = serde_json::from_str(&raw)
+        .map_err(|error| format!("Invalid desktop activation result: {error}"))?;
+    let pid = result
+        .get("processId")
+        .and_then(|value| value.as_u64())
+        .filter(|pid| *pid > 0)
+        .ok_or("Windows did not confirm a desktop application process.")?;
+    Ok(format!(
+        "App started: {} -> {} (PID {}).",
+        app.name, app.target, pid
+    ))
 }
 
 pub(super) fn open_path(path: &Path) -> Result<(), String> {

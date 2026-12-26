@@ -1156,6 +1156,80 @@ fn validate_auth_account(auth: &Value, expected: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn read_auth_value(path: &Path) -> Option<Value> {
+    let raw = fs::read_to_string(path).ok()?;
+    serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok()
+}
+
+fn auth_user_identity(auth: &Value) -> Option<String> {
+    for field in ["access_token", "id_token"] {
+        let token = auth["tokens"][field].as_str().unwrap_or_default();
+        if let Some(payload) = decode_jwt_payload(token) {
+            if let Some(user) = payload["https://api.openai.com/auth"]["chatgpt_user_id"].as_str() {
+                return Some(user.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn auth_identities_match(actual: &Value, expected: &Value) -> bool {
+    let Some(account) = session_from_auth_value(expected).account_id else {
+        return match (
+            actual["OPENAI_API_KEY"].as_str(),
+            expected["OPENAI_API_KEY"].as_str(),
+        ) {
+            (Some(actual_key), Some(expected_key)) => {
+                !expected_key.is_empty()
+                    && actual_key == expected_key
+                    && session_from_auth_value(actual).account_id.is_none()
+            }
+            _ => false,
+        };
+    };
+    if validate_auth_account(actual, &account).is_err()
+        || validate_auth_account(expected, &account).is_err()
+    {
+        return false;
+    }
+    match (auth_user_identity(actual), auth_user_identity(expected)) {
+        (Some(actual_user), Some(expected_user)) => actual_user == expected_user,
+        _ => true,
+    }
+}
+
+fn resolve_active_profile<'a>(
+    hint: Option<&str>,
+    actual: &Value,
+    profiles: impl IntoIterator<Item = (&'a str, &'a Value)>,
+) -> Option<String> {
+    let mut matches: Vec<String> = profiles
+        .into_iter()
+        .filter(|(_, auth)| auth_identities_match(actual, auth))
+        .map(|(name, _)| name.to_owned())
+        .collect();
+    if let Some(hint) = hint.filter(|hint| matches.iter().any(|name| name == hint)) {
+        return Some(hint.to_owned());
+    }
+    (matches.len() == 1).then(|| matches.remove(0))
+}
+
+fn actual_active_profile(db: &Db) -> Option<String> {
+    let actual = read_auth_value(&current_file(AUTH_FILE))?;
+    let profiles: Vec<(&str, Value)> = db
+        .profiles
+        .keys()
+        .filter_map(|name| {
+            read_auth_value(&profile_path(name).join(AUTH_FILE)).map(|auth| (name.as_str(), auth))
+        })
+        .collect();
+    resolve_active_profile(
+        db.active.as_deref(),
+        &actual,
+        profiles.iter().map(|(name, auth)| (*name, auth)),
+    )
+}
+
 fn project_renderer_owner(auth_path: &Path) -> Result<String, String> {
     let raw = fs::read_to_string(auth_path).map_err(|error| error.to_string())?;
     let auth: Value = serde_json::from_str(raw.trim_start_matches('\u{feff}'))
@@ -2726,9 +2800,10 @@ fn view_for_profile(meta: &ProfileMeta, active: Option<&String>) -> ProfileView 
 
 fn app_snapshot(state: Option<State<'_, RuntimeState>>) -> Result<AppSnapshot, String> {
     let db = load_db()?;
+    let active = actual_active_profile(&db);
     let mut profiles = Vec::new();
     for meta in db.profiles.values() {
-        profiles.push(view_for_profile(meta, db.active.as_ref()));
+        profiles.push(view_for_profile(meta, active.as_ref()));
     }
     let launch_target = state.and_then(|runtime| {
         runtime
@@ -2738,7 +2813,7 @@ fn app_snapshot(state: Option<State<'_, RuntimeState>>) -> Result<AppSnapshot, S
             .and_then(|guard| guard.as_ref().map(|app| app.target.clone()))
     });
     Ok(AppSnapshot {
-        active: db.active,
+        active,
         codex_dir: codex_dir().display().to_string(),
         data_dir: locate_data_dir().display().to_string(),
         launch_target,
@@ -2761,12 +2836,11 @@ fn start_codex_app(runtime: &RuntimeState) -> Result<String, String> {
             .launch_target
             .lock()
             .map_err(|_| "launch target cache is locked.".to_string())?;
-        if let Some(found) = find_shell_app() {
-            *guard = Some(found);
-        }
+        // Updates, reinstalls and removals invalidate previously cached targets.
+        *guard = find_shell_app();
         guard.clone()
     }
-    .ok_or_else(|| "No ChatGPT/Codex desktop app was found. On macOS, install it in Applications or set CODEX_SWITCH_APP_PATH.".to_string())?;
+    .ok_or_else(|| "No ChatGPT/Codex desktop app was found for this user. Install the desktop app or set CODEX_SWITCH_APP_PATH to its executable (Windows) or app bundle (macOS).".to_string())?;
     platform::start_app(&app)
 }
 
@@ -3366,6 +3440,7 @@ fn prepare_current_for_new_login(run_id: &str) -> Result<String, String> {
         Ok(db) => db,
         Err(error) => return Err(error),
     };
+    db.active = actual_active_profile(&db);
     if db.active.is_none() && current_files_complete() {
         let session = session_from_auth(&current_file(AUTH_FILE));
         let base = session.name.or(session.email).or(session.account_id)
@@ -3916,6 +3991,7 @@ fn show_main_window(app: &tauri::AppHandle) {
         // or a monitor topology change. Restore normal z-order immediately.
         let _ = window.set_always_on_top(true);
         let _ = window.set_focus();
+        let _ = window.emit("main-window-revealed", ());
         let delayed_window = window.clone();
         thread::spawn(move || {
             thread::sleep(Duration::from_millis(180));
@@ -4792,6 +4868,11 @@ fn resume_pending_switch(runtime: &RuntimeState) -> Result<bool, String> {
         record.stage, record.from_profile, record.target_profile
     ));
 
+    // A fallback restart may have reopened Codex after a failed earlier attempt.
+    if record.stage != "requested" && platform::app_is_running()? {
+        hard_stop_codex_app()?;
+    }
+
     if record.stage == "requested" {
         hard_stop_codex_app()?;
         set_switch_stage(&mut record, "codex-stopped")?;
@@ -4807,17 +4888,25 @@ fn resume_pending_switch(runtime: &RuntimeState) -> Result<bool, String> {
             }
         }
         let db = load_db()?;
+        let actual_auth = read_auth_value(&current_file(AUTH_FILE));
         let source_matches = record.from_profile.as_deref().is_some_and(|name| {
-            let expected = session_from_auth(&profile_path(name).join(AUTH_FILE)).account_id;
-            expected.is_some() && expected == session_from_auth(&current_file(AUTH_FILE)).account_id
+            let expected_auth = read_auth_value(&profile_path(name).join(AUTH_FILE));
+            match (actual_auth.as_ref(), expected_auth.as_ref()) {
+                (Some(actual), Some(expected)) => auth_identities_match(actual, expected),
+                _ => false,
+            }
         });
         append_diagnostic_log(&format!(
             "profile switch source identity verified={} from={:?} target={}",
             source_matches, record.from_profile, record.target_profile
         ));
         if let Some(active_name) = record.from_profile.as_deref() {
-            if db.profiles.contains_key(active_name) && current_files_complete() {
+            if source_matches && db.profiles.contains_key(active_name) && current_files_complete() {
                 save_current_to_profile(active_name)?;
+            } else if !source_matches {
+                append_diagnostic_log(
+                    "stale source profile skipped; saved credentials were left intact",
+                );
             }
         }
         set_switch_stage(&mut record, "current-saved")?;
@@ -4896,19 +4985,25 @@ async fn switch_profile(
         append_diagnostic_log(&format!(
             "profile switch account operation lock acquired target={requested_profile}"
         ));
-        let db = load_db()?;
+        let mut db = load_db()?;
         if !db.profiles.contains_key(&requested_profile) {
             return Err(format!("Profile '{}' was not found.", requested_profile));
         }
         if !profile_files_complete(&requested_profile) {
             return Err(format!("Profile '{}' is incomplete.", requested_profile));
         }
-        if db.active.as_deref() == Some(requested_profile.as_str()) {
+        let actual_active = actual_active_profile(&db);
+        if actual_active.as_deref() == Some(requested_profile.as_str()) {
+            if db.active != actual_active {
+                db.active = actual_active;
+                save_db(&db)?;
+            }
+            clear_switch_recovery()?;
             return Ok(());
         }
 
         let record = SwitchRecoveryRecord {
-            from_profile: db.active,
+            from_profile: actual_active,
             target_profile: requested_profile,
             stage: "requested".to_string(),
             started_at: Utc::now().to_rfc3339(),
@@ -5878,6 +5973,82 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn active_profile_comes_from_credentials_instead_of_a_migrated_hint() {
+        let first = serde_json::json!({"tokens": {"account_id": "account-126"}});
+        let second = serde_json::json!({"tokens": {"account_id": "account-163"}});
+        let profiles = [("ZhangYuXiang", &first), ("dated-profile", &second)];
+        assert_eq!(
+            resolve_active_profile(Some("dated-profile"), &first, profiles),
+            Some("ZhangYuXiang".into())
+        );
+        assert_eq!(
+            resolve_active_profile(Some("dated-profile"), &second, profiles),
+            Some("dated-profile".into())
+        );
+        assert!(!auth_identities_match(&first, &second));
+    }
+
+    #[test]
+    fn unknown_accounts_and_ambiguous_aliases_do_not_trust_a_stale_active_hint() {
+        let first = serde_json::json!({"tokens": {"account_id": "account-a"}});
+        let other = serde_json::json!({"tokens": {"account_id": "account-b"}});
+        assert_eq!(
+            resolve_active_profile(Some("a"), &other, [("a", &first)]),
+            None
+        );
+        assert_eq!(
+            resolve_active_profile(None, &first, [("a", &first), ("alias", &first)]),
+            None
+        );
+        assert_eq!(
+            resolve_active_profile(Some("alias"), &first, [("a", &first), ("alias", &first)]),
+            Some("alias".into())
+        );
+        assert_eq!(
+            resolve_active_profile(Some("a"), &serde_json::json!({}), [("a", &first)]),
+            None
+        );
+    }
+
+    #[test]
+    fn workspace_members_with_different_user_identities_are_not_profile_aliases() {
+        use base64::Engine;
+        let auth = |user: &str| {
+            let payload = serde_json::json!({"https://api.openai.com/auth": {
+                "chatgpt_account_id": "shared-workspace", "chatgpt_user_id": user
+            }});
+            let encoded =
+                base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(payload.to_string());
+            serde_json::json!({"tokens": {
+                "account_id": "shared-workspace", "access_token": format!("e30.{encoded}.fixture")
+            }})
+        };
+        let first = auth("first-user");
+        let second = auth("second-user");
+        assert!(!auth_identities_match(&first, &second));
+        assert_eq!(
+            resolve_active_profile(
+                Some("second"),
+                &first,
+                [("first", &first), ("second", &second)]
+            ),
+            Some("first".into())
+        );
+    }
+
+    #[test]
+    fn api_key_profiles_are_matched_without_inventing_a_chatgpt_account() {
+        let first = serde_json::json!({"OPENAI_API_KEY": "fixture-first"});
+        let second = serde_json::json!({"OPENAI_API_KEY": "fixture-second"});
+        assert!(auth_identities_match(&first, &first));
+        assert!(!auth_identities_match(&first, &second));
+        assert!(!auth_identities_match(
+            &serde_json::json!({}),
+            &serde_json::json!({})
+        ));
+    }
 
     #[test]
     fn optional_subscription_failure_does_not_block_authenticated_login() {
