@@ -10,7 +10,7 @@ function setup(invoke) {
   let clock=1796200000000;
   class FakeDate extends Date { static now(){return clock;} }
   const context={Date:FakeDate, currentLanguage:'zh-cn', showTiboPost:true, latestTiboPost:null,
-    tiboPostState:'loading',tiboRefreshPromise:null,tiboLastAttemptAt:0,tiboResumeListenersStarted:false,
+    tiboRefreshError:'',tiboPostState:'loading',tiboRefreshPromise:null,tiboLastAttemptAt:0,tiboResumeListenersStarted:false,
     tiboRefreshTimer:null,tiboRefreshIntervalMs:300000,fiveHourStatusText:null,statusLastOperationAt:0,
     statusIdleDelayMs:5000,statusIdleTimer:null,resetPostAt:0,resetPostStorageKey:'reset',latestTiboPostStorageKey:'post',
     tiboTickerCharactersPerSecond:5,getTauriInvoke:()=>invoke,console:{warn(){}},
@@ -78,4 +78,16 @@ test('old-only results are labelled and the ticker refreshes on reconnect and re
   p.advance(60000);p.events.visibilitychange();await p.context.tiboRefreshPromise;
   p.events.online();await p.context.tiboRefreshPromise;
   assert.equal(calls,3);
+});
+
+ test('specific source failures appear with and without cache and clear after recovery',async()=>{
+ let failed=true;
+ const p=setup(()=>failed?Promise.reject('nitter.example: HTTP 429 (限流)'):Promise.resolve({latestPost:post('300','Recovered')}));
+ await p.context.refreshLatestTiboPost();
+ assert.match(p.rendered.at(-1).text,/HTTP 429/);
+ p.context.latestTiboPost=post('200','Cached');
+ await p.context.refreshLatestTiboPost();
+ assert.match(p.rendered.at(-1).text,/HTTP 429/);
+ failed=false;await p.context.refreshLatestTiboPost();
+ assert.doesNotMatch(p.rendered.at(-1).text,/HTTP 429/);
 });

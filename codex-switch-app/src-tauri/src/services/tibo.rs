@@ -6,6 +6,7 @@ use std::{collections::BTreeMap, io::Read, thread, time::Duration};
 
 // Public RSS endpoints advertised by the operator: github.com/4cuck/teapawt.
 const RSS_URLS: &[&str] = &[
+    "https://nitter.perennialte.ch/thsottiaux/rss",
     "https://nitter.cf/thsottiaux/rss",
     "https://teapaw.org/thsottiaux/rss",
 ];
@@ -97,6 +98,13 @@ struct Attempt {
 }
 
 fn request(client: &Client, url: &str) -> Result<String, String> {
+    match request_once(client, url) {
+        Err(error) if error.contains("timeout") || error.contains("connection failed") || error.contains("network or TLS error") => request_once(client, url),
+        result => result,
+    }
+}
+
+fn request_once(client: &Client, url: &str) -> Result<String, String> {
     let response = client
         .get(url)
         .header(
@@ -107,9 +115,17 @@ fn request(client: &Client, url: &str) -> Result<String, String> {
         .header(reqwest::header::PRAGMA, "no-cache")
         .header(reqwest::header::ACCEPT_LANGUAGE, "en-US,en;q=0.9")
         .send()
-        .map_err(|error| error.to_string())?
-        .error_for_status()
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| {
+            let host = tauri::Url::parse(url).ok().and_then(|u| u.host_str().map(str::to_owned)).unwrap_or_default();
+            format!("{host}: {}", if error.is_timeout() { "请求超时 / timeout" } else if error.is_connect() { "连接失败 / connection failed" } else { "网络或 TLS 请求失败 / network or TLS error" })
+        })?;
+    let status = response.status();
+    if !status.is_success() {
+        let host = tauri::Url::parse(url).ok().and_then(|u| u.host_str().map(str::to_owned)).unwrap_or_default();
+        return Err(format!("{host}: HTTP {} ({})", status.as_u16(), match status.as_u16() {
+            429 => "限流 / rate limited", 403 => "拒绝访问或人机验证 / access denied", 451 => "地区限制 / region restricted", _ => "消息源异常 / source error"
+        }));
+    }
     let mut body = String::new();
     response
         .take(MAX_RESPONSE_BYTES + 1)
@@ -244,6 +260,9 @@ fn fetch_sources(
     }
     let result = crate::summarize_tibo_timeline(posts.into_values().collect(), now)
         .map(|mut timeline| {
+            if timeline.stale {
+                timeline.refresh_warning = Some(format!("来源只返回较早消息 / sources returned older posts. {}", attempts.iter().filter_map(|a| a.error.as_deref()).collect::<Vec<_>>().join("; ")));
+            }
             timeline.source = attempts
                 .iter()
                 .find(|attempt| {
@@ -267,7 +286,7 @@ fn fetch_sources(
 
 pub(crate) fn fetch() -> Result<TiboTimeline, String> {
     // Reuse Windows registry/macOS system proxy handling from other HTTP requests.
-    let client = super::http::client_builder()?.timeout(Duration::from_secs(10))
+    let client = super::http::client_builder()?.timeout(Duration::from_secs(15))
         .connect_timeout(Duration::from_secs(5))
         .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/140.0 Safari/537.36")
         .build().map_err(|error| error.to_string())?;
@@ -296,6 +315,27 @@ mod tests {
         format!(
             "<rss xmlns:dc=\"http://purl.org/dc/elements/1.1/\"><channel>{items}</channel></rss>"
         )
+    }
+
+    #[test]
+    fn failed_source_reports_host_status_and_reason() {
+        use std::{io::{Read, Write}, net::TcpListener};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/rss", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut buf = [0; 4096];
+            socket.read(&mut buf).unwrap();
+            socket.write_all(b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+        });
+        let client = Client::builder().no_proxy().build().unwrap();
+        let (result, attempts) = fetch_sources(&client, &[url.as_str()], &[], chrono::Utc::now().timestamp());
+        let error = result.unwrap_err();
+        assert!(error.contains("HTTP 429"));
+        assert!(error.contains("限流"));
+        assert!(attempts[0].error.as_ref().unwrap().contains("127.0.0.1"));
+        server.join().unwrap();
     }
 
     #[test]
