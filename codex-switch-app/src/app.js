@@ -40,6 +40,7 @@ var fiveHourStatusRestoreTimer = null;
 var fiveHourConfirmedProfiles = new Set();
 var latestTiboPost = null;
 var tiboPostState = "loading";
+var tiboRefreshError = "";
 var tiboRefreshPromise = null;
 var tiboLastAttemptAt = 0;
 var tiboResumeListenersStarted = false;
@@ -729,6 +730,7 @@ function renderTiboPost(post) {
   } else if (tiboPostState === "outdated") {
     label = currentLanguage === "zh-cn" ? "Tibo（较早消息）：" : "Tibo (older post): ";
   }
+  if (tiboRefreshError) bodyText = tiboRefreshError + " · " + bodyText;
   renderStatusTicker(label, bodyText);
 }
 
@@ -772,7 +774,7 @@ function showLatestTiboPost() {
   if (!showTiboPost) return;
   if (!latestTiboPost || !latestTiboPost.text) {
     renderStatusTicker("Tibo：", tiboPostState === "unavailable"
-      ? (currentLanguage === "zh-cn" ? "暂时无法获取最新消息，稍后自动重试" : "Latest post unavailable; retrying automatically")
+      ? (currentLanguage === "zh-cn" ? "暂时无法获取最新消息，稍后自动重试" : "Latest post unavailable; retrying automatically") + (tiboRefreshError ? " · " + tiboRefreshError : "")
       : (currentLanguage === "zh-cn" ? "正在获取最新消息…" : "Loading latest post…"));
     return;
   }
@@ -861,6 +863,7 @@ function refreshLatestTiboPost() {
   tiboRefreshPromise = Promise.resolve().then(function () {
     return invoke("get_tibo_timeline");
   }).then(function (timeline) {
+    tiboRefreshError = timeline.refreshWarning || "";
     updateResetIndicatorFromTimeline(timeline);
     var post = timeline && timeline.latestPost;
     if (!post || !post.text) {
@@ -870,6 +873,7 @@ function refreshLatestTiboPost() {
     var nextId = String(post.url || "").match(/\/status\/(\d+)$/);
     if (previousId && nextId && (previousId[1].length > nextId[1].length ||
         (previousId[1].length === nextId[1].length && previousId[1] > nextId[1]))) {
+      tiboRefreshError = (currentLanguage === "zh-cn" ? "来源消息比本地缓存更旧" : "Source is older than cached post") + (tiboRefreshError ? " · " + tiboRefreshError : "");
       tiboPostState = "cached";
       showLatestTiboPostIfIdle();
       return;
@@ -879,6 +883,7 @@ function refreshLatestTiboPost() {
     saveCachedTiboPost(post);
     showLatestTiboPostIfIdle();
   }).catch(function (error) {
+    tiboRefreshError = String(error && error.message || error);
     refreshResetIndicator();
     tiboPostState = latestTiboPost ? "cached" : "unavailable";
     showLatestTiboPostIfIdle();

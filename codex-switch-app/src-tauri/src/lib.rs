@@ -138,6 +138,7 @@ struct TiboTimeline {
     reset_post_at: Option<i64>,
     checked_at: i64,
     source: Option<String>,
+    refresh_warning: Option<String>,
     stale: bool,
 }
 
@@ -180,6 +181,7 @@ fn summarize_tibo_timeline(posts: Vec<SocialPost>, now: i64) -> Result<TiboTimel
         reset_post_at,
         checked_at: now,
         source: None,
+        refresh_warning: None,
         stale,
     })
 }
