@@ -543,7 +543,8 @@ impl InnerWebView {
     unsafe {
       controller.SetIsVisible(attributes.visible)?;
 
-      if attributes.focused {
+      // Background subscription/usage probes must not take keyboard focus.
+      if attributes.visible && attributes.focused {
         controller.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC)?;
       }
     }
