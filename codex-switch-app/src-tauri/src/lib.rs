@@ -36,6 +36,8 @@ mod platform;
 mod project_sync;
 mod services;
 mod storage;
+#[cfg(test)]
+mod profile_recovery_tests;
 
 const TRAY_ID: &str = "codex-switch-tray";
 const FLOATING_BAR_ID: &str = "floating-bar";
@@ -61,6 +63,7 @@ const TIBO_TIMELINE_URLS: [&str; 4] = [
 ];
 const TIBO_NITTER_URL: &str = "https://x.noodl3.net/thsottiaux";
 static DIAGNOSTIC_LOG_LOCK: Mutex<()> = Mutex::new(());
+static PROFILE_INDEX_LOCK: Mutex<()> = Mutex::new(());
 static APP_SETTINGS_LOCK: Mutex<()> = Mutex::new(());
 static WEB_SESSION_CLEANUP_LOCK: Mutex<()> = Mutex::new(());
 #[cfg(windows)]
@@ -243,7 +246,7 @@ impl Default for Db {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 struct ProfileMeta {
     name: String,
@@ -669,11 +672,31 @@ fn ensure_dirs() -> Result<(), String> {
 }
 
 fn load_db() -> Result<Db, String> {
+    let _guard = PROFILE_INDEX_LOCK
+        .lock()
+        .map_err(|_| "Profile index lock unavailable.")?;
+    load_db_locked(true)
+}
+
+fn load_existing_db() -> Result<Db, String> {
+    let _guard = PROFILE_INDEX_LOCK
+        .lock()
+        .map_err(|_| "Profile index lock unavailable.")?;
+    load_db_locked(false)
+}
+
+fn load_db_locked(allow_create: bool) -> Result<Db, String> {
     ensure_dirs()?;
     let path = db_path();
     if !path.exists() {
+        if !allow_create {
+            return Err("Missing profile index; web session cleanup skipped.".into());
+        }
+        if storage::profile_rename::pending(&profiles_dir()) {
+            return Err("改名恢复需要原档案索引，现有文件已保留 / Missing profile index for rename recovery.".into());
+        }
         let db = Db::default();
-        save_db(&db)?;
+        save_db_unlocked(&db)?;
         return Ok(db);
     }
     let raw = fs::read_to_string(&path).map_err(|error| error.to_string())?;
@@ -687,10 +710,21 @@ fn load_db() -> Result<Db, String> {
         profile.created_at = normalize_profile_timestamp(&profile.created_at);
         profile.updated_at = normalize_profile_timestamp(&profile.updated_at);
     }
+    storage::profile_rename::recover(&profiles_dir(), &db)?;
     Ok(db)
 }
 
 fn save_db(db: &Db) -> Result<(), String> {
+    let _guard = PROFILE_INDEX_LOCK
+        .lock()
+        .map_err(|_| "Profile index lock unavailable.")?;
+    if storage::profile_rename::pending(&profiles_dir()) {
+        return Err("请先恢复档案改名 / Pending profile rename recovery.".into());
+    }
+    save_db_unlocked(db)
+}
+
+fn save_db_unlocked(db: &Db) -> Result<(), String> {
     ensure_dirs()?;
     let path = db_path();
     let tmp = path.with_extension("json.tmp");
@@ -3680,9 +3714,7 @@ fn cleanup_web_sessions(app: Option<&tauri::AppHandle>) -> Result<(), String> {
     let root = locate_data_dir();
     let report = platform::web_session_cleanup::cleanup(app, &root.join("web-sessions"), || {
         // Fail closed. A missing or corrupt index must never mean "no references".
-        let raw = fs::read_to_string(db_path()).map_err(|error| error.to_string())?;
-        let db: Db = serde_json::from_str(raw.trim_start_matches('\u{feff}'))
-            .map_err(|error| error.to_string())?;
+        let db = load_existing_db()?;
         if db.schema_version > storage::SCHEMA_VERSION {
             return Err("Unknown profile schema; web session cleanup skipped.".into());
         }
@@ -5800,44 +5832,7 @@ fn rename_profile_in(
     proposed: &str,
     save: impl FnOnce(&Db) -> Result<(), String>,
 ) -> Result<String, String> {
-    let name = proposed.trim();
-    let stem = name.split('.').next().unwrap_or_default().to_ascii_uppercase();
-    if name.is_empty() || name.chars().count() > 100 || safe_profile_name(name) != name
-        || name.chars().any(char::is_control) || name.ends_with('.')
-        || matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || (stem.len() == 4 && (stem.starts_with("COM") || stem.starts_with("LPT")) && matches!(stem.as_bytes()[3], b'1'..=b'9'))
-    {
-        return Err("名称须为 1–100 个字符，不能包含路径或系统保留字符 / Invalid profile name.".into());
-    }
-    let previous = db.profiles.get(old_name).cloned().ok_or("Profile not found.")?;
-    if name == old_name { return Ok(name.into()); }
-    let folded = name.to_lowercase();
-    if directory.join(name).exists() || db.profiles.keys().any(|key| key.to_lowercase() == folded)
-        || fs::read_dir(directory).map_err(|e| e.to_string())?.any(|entry| entry.is_ok_and(|entry| entry.file_name().to_string_lossy().to_lowercase() == folded))
-    {
-        return Err("此名称已存在，请使用其他名称 / Profile name already exists.".into());
-    }
-    let raw = directory.join(old_name);
-    let source = if raw.exists() { raw } else { directory.join(safe_profile_name(old_name)) };
-    if !fs::symlink_metadata(&source).is_ok_and(|meta| meta.is_dir() && !meta.file_type().is_symlink()) {
-        return Err("Cannot rename a missing or linked profile folder.".into());
-    }
-    let destination = directory.join(name);
-    fs::rename(&source, &destination).map_err(|e| e.to_string())?;
-    let active = db.active.clone();
-    let mut updated = previous.clone();
-    updated.name = name.into();
-    db.profiles.remove(old_name);
-    db.profiles.insert(name.into(), updated);
-    if db.active.as_deref() == Some(old_name) { db.active = Some(name.into()); }
-    if let Err(error) = save(db) {
-        db.profiles.remove(name);
-        db.profiles.insert(old_name.into(), previous);
-        db.active = active;
-        fs::rename(&destination, &source).map_err(|_| "Failed to save name and restore folder. Profile data remains in the new folder.".to_string())?;
-        return Err(error);
-    }
-    Ok(name.into())
+    storage::profile_rename::rename(directory, db, old_name, proposed, save)
 }
 
 #[tauri::command]
@@ -5849,32 +5844,83 @@ async fn rename_profile(
     let worker = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let runtime = worker.state::<RuntimeState>();
-        let _guard = runtime.subscription_refresh_lock.lock().map_err(|_| "Account operation lock unavailable.")?;
-        let login = runtime.managed_login.lock().map_err(|_| "Login state unavailable.")?;
-        if (login.run_id.is_some() && !login.terminal) || login_recovery_path().exists() || load_switch_recovery()?.is_some() {
-            return Err("请先完成授权或档案切换 / Finish the pending account operation first.".to_string());
+        let _guard = runtime
+            .subscription_refresh_lock
+            .lock()
+            .map_err(|_| "Account operation lock unavailable.")?;
+        let login = runtime
+            .managed_login
+            .lock()
+            .map_err(|_| "Login state unavailable.")?;
+        if (login.run_id.is_some() && !login.terminal)
+            || login_recovery_path().exists()
+            || load_switch_recovery()?.is_some()
+        {
+            return Err(
+                "请先完成授权或档案切换 / Finish the pending account operation first.".to_string(),
+            );
         }
         let mut db = load_db()?;
-        rename_profile_in(&profiles_dir(), &mut db, &profile_name, &new_name, save_db)?;
+        rename_profile_in(
+            &profiles_dir(),
+            &mut db,
+            &profile_name,
+            &new_name,
+            save_db_unlocked,
+        )?;
         Ok::<(), String>(())
-    }).await.map_err(|_| "Rename worker failed.".to_string())??;
+    })
+    .await
+    .map_err(|_| "Rename worker failed.".to_string())??;
     app_snapshot(Some(app.state::<RuntimeState>()))
 }
 
+fn delete_profile_with_lock(
+    lock: &Mutex<()>,
+    profile_name: &str,
+    check_login: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    let _guard = lock
+        .lock()
+        .map_err(|_| "Account operation lock unavailable.")?;
+    check_login()?;
+    delete_profile_files(profile_name)
+}
+
 #[tauri::command]
-fn delete_profile(
+async fn delete_profile(
     app: tauri::AppHandle,
-    state: State<'_, RuntimeState>,
     profile_name: String,
 ) -> Result<AppSnapshot, String> {
+    let worker = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let runtime = worker.state::<RuntimeState>();
+        delete_profile_with_lock(&runtime.subscription_refresh_lock, &profile_name, || {
+            let login = runtime
+                .managed_login
+                .lock()
+                .map_err(|_| "Login state unavailable.")?;
+            if login.run_id.is_some() && !login.terminal {
+                return Err("请先完成授权 / Finish the active login first.".into());
+            }
+            Ok(())
+        })
+    })
+    .await
+    .map_err(|_| "Profile deletion worker failed.".to_string())??;
+    schedule_web_session_cleanup(app.clone());
+    app_snapshot(Some(app.state::<RuntimeState>()))
+}
+
+fn delete_profile_files(profile_name: &str) -> Result<(), String> {
     let mut db = load_db()?;
     if load_switch_recovery()?.is_some() || login_recovery_path().exists() {
         return Err("请先完成档案切换或登录 / Finish profile switch or login first.".into());
     }
-    if !db.profiles.contains_key(&profile_name) {
+    if !db.profiles.contains_key(profile_name) {
         return Err(format!("Profile '{profile_name}' does not exist."));
     }
-    let src = profile_path(&profile_name);
+    let src = profile_path(profile_name);
     if src.exists() {
         let trash = trash_dir();
         fs::create_dir_all(&trash).map_err(|error| {
@@ -5882,14 +5928,14 @@ fn delete_profile(
         })?;
         let mut dest = trash.join(format!(
             "{}_{}",
-            safe_profile_name(&profile_name),
+            safe_profile_name(profile_name),
             now_stamp()
         ));
         let mut duplicate_index = 1;
         while dest.exists() {
             dest = trash.join(format!(
                 "{}_{}_{}",
-                safe_profile_name(&profile_name),
+                safe_profile_name(profile_name),
                 now_stamp(),
                 duplicate_index
             ));
@@ -5913,13 +5959,12 @@ fn delete_profile(
                 )
             })?;
     }
-    db.profiles.remove(&profile_name);
-    if db.active.as_ref() == Some(&profile_name) {
+    db.profiles.remove(profile_name);
+    if db.active.as_deref() == Some(profile_name) {
         db.active = None;
     }
     save_db(&db)?;
-    schedule_web_session_cleanup(app);
-    app_snapshot(Some(state))
+    Ok(())
 }
 
 #[tauri::command]
@@ -6601,6 +6646,7 @@ mod tests {
         assert!(rename_profile_in(&root, &mut db, &old, "新名称", |_| Err("index unavailable".into())).is_err());
         assert!(ProfileFiles::read(&root.join(&old)).unwrap() == original);
         assert_eq!(db.active.as_deref(), Some(old.as_str()));
+        storage::profile_rename::recover(&root, &db).unwrap();
         rename_profile_in(&root, &mut db, &old, "新名称", |_| Ok(())).unwrap();
         assert!(ProfileFiles::read(&root.join("新名称")).unwrap() == original);
         assert!(!root.join(&old).exists());

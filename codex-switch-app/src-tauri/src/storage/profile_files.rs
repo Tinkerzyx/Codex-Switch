@@ -63,7 +63,7 @@ impl ProfileFiles {
             .map_err(|_| "Cannot read config.toml as UTF-8.".into())
     }
 
-    fn digest(&self) -> String {
+    pub(crate) fn digest(&self) -> String {
         let mut hash = Sha256::new();
         for content in [&self.auth, &self.config] {
             match content {
