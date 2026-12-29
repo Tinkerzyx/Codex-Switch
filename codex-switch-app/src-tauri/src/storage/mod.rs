@@ -1,3 +1,4 @@
+pub(crate) mod profile_files;
 use std::{
     fs::{self, File, OpenOptions},
     io,

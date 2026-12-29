@@ -9,6 +9,7 @@ const update = source.slice(source.indexOf('function updateNativeTray()'), sourc
 test('tray payload retains account selection and sends finite remaining quota or null', async () => {
   const calls = [];
   const context = vm.createContext({
+    confirmDialogOpen: false,
     profiles: [{ name: 'A', active: true, primaryLeft: 85 }, { name: 'B', active: false, primaryLeft: NaN }, { name: 'C', active: false }],
     getTauriInvoke: () => (command, payload) => { calls.push({ command, payload }); return Promise.resolve(); },
     console

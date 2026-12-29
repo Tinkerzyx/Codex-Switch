@@ -24,7 +24,7 @@
               <button class="image-action top-icon-action column-toggle-action" id="columnToggleBtn" title="Single column" aria-label="Single column" hidden>
                 <img src="./assets/single-column.png" alt="" />
               </button>
-              <button class="image-action top-icon-action" id="storeBtn" title="Store" aria-label="Store">
+              <button class="image-action top-icon-action" id="storeBtn" title="Store" aria-label="Store" hidden>
                 <img src="./assets/store.png" alt="" />
               </button>
               <button class="image-action top-icon-action" id="moreBtn" title="More" aria-label="More">
@@ -44,14 +44,11 @@
               <button class="image-action" id="refreshBtn" title="Refresh" aria-label="Refresh">
                 <img src="./assets/refresh.png" alt="" />
               </button>
-              <button class="image-action primary-image-action" id="switchBtn" title="Activate" aria-label="Activate">
-                <img src="./assets/switch.png" alt="" />
+              <button class="image-action" id="compactProfilesBtn" title="Collapse cards" aria-label="Collapse cards" aria-pressed="false" aria-controls="profileList">
+                <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 8h.01"/><path d="M13.354 20H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v7"/><path d="M16 17h6"/><path d="M6 8h.01"/></svg>
               </button>
               <button class="image-action" id="loginBtn" title="New profile" aria-label="New profile">
                 <img src="./assets/login-new.png" alt="" />
-              </button>
-              <button class="image-action danger-image-action" id="deleteBtn" title="Delete" aria-label="Delete">
-                <img src="./assets/delete.png" alt="" />
               </button>
             </div>
           </div>
@@ -69,6 +66,10 @@
         <div class="side-header">
           <div class="side-title-row">
             <h2 id="sideTitle">Config</h2>
+            <div class="profile-name-control" id="profileNameControl" hidden>
+              <button id="profileNameLabel" class="profile-name-label" type="button"></button>
+              <input id="profileNameInput" class="profile-name-input" aria-label="档案名称" maxlength="100" autocomplete="off" spellcheck="false" hidden />
+            </div>
             <div class="side-controls" id="sideControls"></div>
           </div>
           <button class="close-button" id="closeSideBtn" title="Close" aria-label="Close">
@@ -101,10 +102,13 @@
         <section class="confirm-dialog" role="dialog" aria-modal="true" aria-labelledby="confirmTitle">
           <h2 id="confirmTitle">Start New Profile</h2>
           <p id="confirmMessage">Current auth/config will be backed up, then ChatGPT/Codex will restart for login.</p>
-          <label id="defaultBrowserOption" hidden>
-            <input id="defaultBrowserLogin" type="checkbox" />
-            <span id="defaultBrowserLabel"></span>
-          </label>
+          <div class="login-source-control" id="loginSourceControl" role="tablist" aria-label="授权来源" hidden>
+            <button type="button" data-login-source="internal" role="tab"></button>
+            <button type="button" data-login-source="browser" role="tab"></button>
+            <button type="button" data-login-source="relay" role="tab"></button>
+          </div>
+          <textarea id="relayConfigInput" class="relay-auth-input" aria-label="config.toml" placeholder="config.toml" spellcheck="false" autocomplete="off" autocapitalize="off" hidden></textarea>
+          <p id="newProfileError" class="new-profile-error" role="alert" hidden></p>
           <input class="confirm-input" id="confirmInput" type="text" autocomplete="off" hidden />
           <div class="confirm-choice" id="confirmChoice" hidden>
             <button data-confirm-choice="weekly">Weekly</button>
