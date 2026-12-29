@@ -1,4 +1,5 @@
 pub(crate) mod profile_files;
+pub(crate) mod profile_rename;
 use std::{
     fs::{self, File, OpenOptions},
     io,

@@ -1,6 +1,8 @@
-# 当前共同基线 main / 1.9.4
+# 当前共同基线 main / 2.1.1
 
-最近一次双方合并基线为 PR #8，提交 `36e677f9c46b6ea31527063962cfa58316db93bf`。本批中转站及界面调整为独立交接分支 `codex/relay-ui-2.1.0`，Mac 本地版本 2.1.0，尚未合入 main。Windows 接续要求、验收清单和验证限制见 [2.1.0 交接说明](WINDOWS-HANDOFF-2.1.0.md)。本批暂不运行 GitHub CI，待用户明确指定。
+PR #9 已合入 main，合并提交 `2e393516de695d66b85626007d07bf00d8496cfe`，共享版本 2.1.1。中转站及界面功能见 [2.1.0 交接说明](WINDOWS-HANDOFF-2.1.0.md)，Windows 适配及验证边界见 [2.1.1 验证记录](WINDOWS-2.1.1-VERIFICATION.md)。
+
+独立修复分支 `codex/fix-profile-recovery-2.1.2` 处理改名中断恢复和删除与后台刷新并发，行为与复验项目见 [档案恢复修复](PROFILE-RECOVERY.md)。本批暂不运行 CI，尚未合并。
 
 以下为历史记录，旧的“下一步”清单不代表当前需求。
 
