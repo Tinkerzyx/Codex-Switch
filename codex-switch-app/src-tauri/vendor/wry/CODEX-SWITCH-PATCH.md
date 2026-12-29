@@ -1,0 +1,5 @@
+This copy is Wry 0.55.1 from crates.io. Its original MIT and Apache licenses are included.
+
+The macOS backend includes the focus guards from https://github.com/tauri-apps/wry/pull/1866. Initial keyboard focus and application activation are requested only for a visible, focused webview. Hidden subscription and usage probes therefore leave the editor focus intact.
+
+The remaining source and dependencies are unchanged. Remove this patch when the application moves to a compatible Tauri release containing the upstream fix.

@@ -18,15 +18,16 @@ use std::{
     thread,
     time::Duration,
 };
+use storage::profile_files::{ProfileFiles, SwitchBackup};
 use tauri::{
     image::Image,
     menu::{Menu, MenuItem, PredefinedMenuItem},
     tray::{MouseButton, TrayIconBuilder, TrayIconEvent},
     Emitter, LogicalSize, Manager, PhysicalPosition, State, WebviewUrl, WebviewWindowBuilder,
 };
-use uuid::Uuid;
 #[cfg(not(target_os = "macos"))]
 use tauri_plugin_notification::NotificationExt;
+use uuid::Uuid;
 
 mod cloudbase;
 mod commands;
@@ -98,6 +99,8 @@ struct ManagedLoginRuntime {
 struct LoginRecoveryRecord {
     run_id: String,
     backup_dir: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    backup: Option<SwitchBackup>,
     previous_active: Option<String>,
     #[serde(default)]
     pending_profile_name: Option<String>,
@@ -107,6 +110,8 @@ struct LoginRecoveryRecord {
 #[serde(rename_all = "camelCase")]
 struct SwitchRecoveryRecord {
     from_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    backup: Option<SwitchBackup>,
     target_profile: String,
     stage: String,
     started_at: String,
@@ -398,6 +403,17 @@ struct ProfileUsage {
     secondary_left: Option<f64>,
     expires_at: Option<String>,
     reset: String,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum UsageReading {
+    Subscription(ProfileUsage),
+    Relay {
+        #[serde(rename = "profileName")]
+        profile_name: String,
+        relay: services::relay::RelayUsage,
+    },
 }
 
 #[derive(Serialize)]
@@ -790,16 +806,43 @@ fn profile_path(name: &str) -> PathBuf {
     safe
 }
 
-fn managed_files() -> [&'static str; 2] {
-    [AUTH_FILE, CONFIG_FILE]
-}
-
-fn current_files_complete() -> bool {
-    core::auth_files::signature(&codex_dir()).is_ok()
-}
-
 fn profile_files_complete(name: &str) -> bool {
-    core::auth_files::signature(&profile_path(name)).is_ok()
+    load_db().is_ok_and(|db| target_files(&db, name).is_ok())
+}
+
+fn target_files(db: &Db, name: &str) -> Result<ProfileFiles, String> {
+    if !db.profiles.contains_key(name) {
+        return Err("Profile not found.".into());
+    }
+    let mut files = ProfileFiles::read(&profile_path(name))?;
+    if is_relay_profile(db, name) {
+        // Older relay folders can contain auth.json. Never deploy it or remove the original.
+        files.auth = None;
+        validate_relay_config(files.config_text()?)?;
+    } else {
+        validate_official_files(&files)?;
+    }
+    Ok(files)
+}
+
+fn validate_official_files(files: &ProfileFiles) -> Result<Value, String> {
+    let raw = std::str::from_utf8(files.auth.as_deref().ok_or("Missing auth.json.")?)
+        .map_err(|_| "Unreadable auth.json.")?;
+    let config = files.config_text()?;
+    core::auth_files::validate(raw, Some(config))?;
+    if contains_relay_token(config)? {
+        return Err("官方档案含中转站密钥，已阻止混用 / Refused to mix relay configuration with account credentials.".into());
+    }
+    serde_json::from_str(raw.trim_start_matches('\u{feff}'))
+        .map_err(|_| "Invalid auth.json.".into())
+}
+
+fn contains_relay_token(raw: &str) -> Result<bool, String> {
+    let config = raw
+        .trim_start_matches('\u{feff}')
+        .parse::<toml::Table>()
+        .map_err(|_| "Invalid provider configuration.".to_string())?;
+    Ok(services::relay::has_relay_token(&config))
 }
 
 fn file_size_label(path: &Path) -> String {
@@ -818,36 +861,6 @@ fn file_size_label(path: &Path) -> String {
 
 fn read_text(path: &Path) -> String {
     fs::read_to_string(path).unwrap_or_else(|_| format!("{} is missing.", path.display()))
-}
-
-fn backup_current(reason: &str, move_files: bool) -> Result<Option<PathBuf>, String> {
-    ensure_dirs()?;
-    let existing: Vec<PathBuf> = managed_files()
-        .iter()
-        .map(|name| current_file(name))
-        .filter(|path| path.exists())
-        .collect();
-    if existing.is_empty() {
-        return Ok(None);
-    }
-
-    let dir = backups_dir().join(format!("{}_{}", now_stamp(), reason));
-    fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
-    for src in existing {
-        let dest = dir.join(src.file_name().unwrap_or_default());
-        if move_files {
-            fs::rename(&src, &dest)
-                .or_else(|_| {
-                    fs::copy(&src, &dest)
-                        .map(|_| ())
-                        .and_then(|_| fs::remove_file(&src))
-                })
-                .map_err(|error| error.to_string())?;
-        } else {
-            fs::copy(&src, &dest).map_err(|error| error.to_string())?;
-        }
-    }
-    Ok(Some(dir))
 }
 
 fn save_login_recovery(record: &LoginRecoveryRecord) -> Result<(), String> {
@@ -874,19 +887,14 @@ fn restore_pending_login_recovery() -> Result<Option<LoginRecoveryRecord>, Strin
     let record: LoginRecoveryRecord = serde_json::from_str(raw.trim_start_matches('\u{feff}'))
         .map_err(|error| format!("Failed to parse login recovery state: {error}"))?;
 
-    fs::create_dir_all(codex_dir()).map_err(|error| error.to_string())?;
-    for name in managed_files() {
-        let current = current_file(name);
-        if current.exists() {
-            fs::remove_file(&current).map_err(|error| error.to_string())?;
-        }
-        if let Some(backup_dir) = record.backup_dir.as_deref() {
-            let backup = backup_dir.join(name);
-            if backup.exists() {
-                fs::copy(&backup, &current).map_err(|error| error.to_string())?;
-            }
-        }
-    }
+    let previous = match (&record.backup, record.backup_dir.as_deref()) {
+        (Some(backup), _) => backup.read(&backups_dir())?,
+        // Compatibility with login journals created before verified backups.
+        (None, Some(dir)) if dir.is_dir() => ProfileFiles::read(dir)?,
+        (None, Some(_)) => return Err("Login backup is missing. Login recovery paused.".into()),
+        (None, None) => ProfileFiles::default(),
+    };
+    previous.install(&codex_dir(), &ProfileFiles::read(&codex_dir())?)?;
 
     let mut db = load_db()?;
     if let Some(name) = record.pending_profile_name.as_deref() {
@@ -922,36 +930,89 @@ fn set_pending_login_profile_name(name: &str) -> Result<(), String> {
     save_login_recovery(&record)
 }
 
+fn provider_identity(directory: &Path) -> Result<toml::Value, String> {
+    let raw = match fs::read_to_string(directory.join(CONFIG_FILE)) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(_) => return Err("Cannot read the provider configuration.".into()),
+    };
+    provider_identity_from_text(&raw)
+}
+
+fn provider_identity_from_text(raw: &str) -> Result<toml::Value, String> {
+    let config: toml::Table = raw
+        .trim_start_matches('\u{feff}')
+        .parse()
+        .map_err(|_| "Cannot verify an invalid provider configuration.".to_string())?;
+    let provider = config
+        .get("model_provider")
+        .and_then(toml::Value::as_str)
+        .unwrap_or("openai");
+    let mut identity = toml::Table::new();
+    identity.insert("provider".into(), toml::Value::String(provider.into()));
+    if let Some(settings) = config
+        .get("model_providers")
+        .and_then(|providers| providers.get(provider))
+    {
+        identity.insert("settings".into(), settings.clone());
+    }
+    for key in [
+        "forced_login_method",
+        "preferred_auth_method",
+        "base_url",
+        "experimental_bearer_token",
+    ] {
+        if let Some(value) = config.get(key) {
+            identity.insert(key.into(), value.clone());
+        }
+    }
+    Ok(toml::Value::Table(identity))
+}
+
+fn ensure_same_provider(current: &Path, stored: &Path) -> Result<(), String> {
+    if provider_identity(current)? != provider_identity(stored)? {
+        return Err("当前服务配置与档案不一致，已阻止写回 / Provider mismatch; saved profile was left untouched.".into());
+    }
+    Ok(())
+}
+
 fn save_current_to_profile(profile_name: &str) -> Result<(), String> {
-    core::auth_files::signature(&codex_dir())?;
+    let current = ProfileFiles::read(&codex_dir())?;
+    save_profile_snapshot(profile_name, &current)
+}
 
-    let dest = profile_path(profile_name);
-    // Read once and validate before touching either file in an existing profile.
-    let auth_path = current_file(AUTH_FILE);
-    let auth_raw = fs::read_to_string(&auth_path).map_err(|error| error.to_string())?;
-    let auth: Value = serde_json::from_str(auth_raw.trim_start_matches('\u{feff}'))
-        .map_err(|error| error.to_string())?;
-    if dest.join(AUTH_FILE).exists() {
-        let expected = session_from_auth(&dest.join(AUTH_FILE)).account_id.ok_or(
-            "Existing profile has no verifiable account identity; refusing to overwrite it.",
-        )?;
-        validate_auth_account(&auth, &expected).map_err(|error| {
-            append_diagnostic_log(&format!(
-                "profile save blocked profile={profile_name}: {error}"
-            ));
-            error
-        })?;
-    }
-    fs::create_dir_all(&dest).map_err(|error| error.to_string())?;
-    replace_json_file(&dest.join(AUTH_FILE), &auth)?;
-    if current_file(CONFIG_FILE).exists() {
-        fs::copy(current_file(CONFIG_FILE), dest.join(CONFIG_FILE))
-            .map_err(|error| error.to_string())?;
-    } else if dest.join(CONFIG_FILE).exists() {
-        fs::remove_file(dest.join(CONFIG_FILE)).map_err(|error| error.to_string())?;
-    }
-
+fn save_profile_snapshot(profile_name: &str, current: &ProfileFiles) -> Result<(), String> {
     let mut db = load_db()?;
+    let dest = profile_path(profile_name);
+    let stored = ProfileFiles::read(&dest)?;
+    if is_relay_profile(&db, profile_name) {
+        if current.auth.is_some() || !relay_config_matches(current, &stored) {
+            return Err("中转站身份不符，已阻止写回 / Relay profile mismatch.".into());
+        }
+        validate_relay_config(current.config_text()?)?;
+        // Preserve any archived credentials in a legacy folder. They are never deployed.
+        let saved = ProfileFiles {
+            auth: stored.auth.clone(),
+            config: current.config.clone(),
+        };
+        saved.install(&dest, &stored)?;
+    } else {
+        let auth = validate_official_files(current)?;
+        if db.profiles.contains_key(profile_name) || stored.auth.is_some() {
+            let expected = validate_official_files(&stored)?;
+            if !auth_identities_match(&auth, &expected)
+                || provider_identity_from_text(current.config_text()?)?
+                    != provider_identity_from_text(stored.config_text()?)?
+            {
+                return Err(
+                    "账号或服务商不匹配，未改动档案 / Account or provider mismatch.".into(),
+                );
+            }
+        }
+        storage::private_dir(&dest).map_err(|e| e.to_string())?;
+        current.install(&dest, &stored)?;
+    }
+
     let previous = db.profiles.get(profile_name).cloned();
     let created_at = previous
         .as_ref()
@@ -987,39 +1048,14 @@ fn save_current_to_profile(profile_name: &str) -> Result<(), String> {
     save_db(&db)
 }
 
-fn restore_profile(profile_name: &str) -> Result<(), String> {
-    core::auth_files::check_store(&codex_dir())?;
-    if !profile_files_complete(profile_name) {
-        return Err(
-            "Selected profile has invalid credentials or an unsupported credential store."
-                .to_string(),
-        );
-    }
-
-    fs::create_dir_all(codex_dir()).map_err(|error| error.to_string())?;
-    for name in managed_files() {
-        let path = current_file(name);
-        if path.exists() {
-            fs::remove_file(path).map_err(|error| error.to_string())?;
-        }
-    }
-    for name in managed_files() {
-        if !profile_path(profile_name).join(name).exists() {
-            continue;
-        }
-        let tmp = current_file(&format!("{name}.tmp"));
-        fs::copy(profile_path(profile_name).join(name), &tmp).map_err(|error| error.to_string())?;
-        fs::rename(&tmp, current_file(name))
-            .or_else(|_| {
-                fs::copy(&tmp, current_file(name))
-                    .map(|_| ())
-                    .and_then(|_| fs::remove_file(&tmp))
-            })
-            .map_err(|error| error.to_string())?;
-    }
-
+fn restore_profile(record: &SwitchRecoveryRecord) -> Result<(), String> {
     let mut db = load_db()?;
-    db.active = Some(profile_name.to_string());
+    let target = target_files(&db, &record.target_profile)?;
+    let backup = record.backup.as_ref().ok_or("Missing switch backup.")?;
+    let before = backup.read(&backups_dir())?;
+    target.install(&codex_dir(), &before)?;
+    // install verifies both files (including absence) before changing the active hint.
+    db.active = Some(record.target_profile.clone());
     save_db(&db)
 }
 
@@ -1041,17 +1077,17 @@ fn safe_profile_name(name: &str) -> String {
 fn unique_profile_name(base: &str) -> Result<String, String> {
     let db = load_db()?;
     let clean = safe_profile_name(base);
-    if !db.profiles.contains_key(&clean) {
+    if !db.profiles.contains_key(&clean) && !profile_path(&clean).exists() {
         return Ok(clean);
     }
     let stamped = format!("{}_{}", clean, now_stamp());
-    if !db.profiles.contains_key(&stamped) {
+    if !db.profiles.contains_key(&stamped) && !profile_path(&stamped).exists() {
         return Ok(stamped);
     }
     let mut index = 2;
     loop {
         let candidate = format!("{stamped}_{index}");
-        if !db.profiles.contains_key(&candidate) {
+        if !db.profiles.contains_key(&candidate) && !profile_path(&candidate).exists() {
             return Ok(candidate);
         }
         index += 1;
@@ -1217,17 +1253,74 @@ fn resolve_active_profile<'a>(
     (matches.len() == 1).then(|| matches.remove(0))
 }
 
+fn relay_config_matches(live: &ProfileFiles, stored: &ProfileFiles) -> bool {
+    let (Ok(raw), Ok(expected)) = (live.config_text(), stored.config_text()) else {
+        return false;
+    };
+    if raw.is_empty() || expected.is_empty() {
+        return false;
+    }
+    if raw == expected {
+        return true;
+    }
+    // Non-provider preferences (e.g. a trusted project) may have changed.
+    services::relay::same_endpoint(raw, expected)
+        && provider_identity_from_text(raw)
+            .is_ok_and(|id| provider_identity_from_text(expected).is_ok_and(|other| id == other))
+}
+
+fn matching_relay(db: &Db, files: &ProfileFiles) -> Option<String> {
+    let mut candidates = Vec::new();
+    let mut exact = Vec::new();
+    for name in db.profiles.keys().filter(|name| is_relay_profile(db, name)) {
+        let Ok(stored) = ProfileFiles::read(&profile_path(name)) else {
+            continue;
+        };
+        if relay_config_matches(files, &stored) {
+            candidates.push(name);
+            if stored.config == files.config {
+                exact.push(name);
+            }
+        }
+    }
+    let matches = if exact.is_empty() { candidates } else { exact };
+    db.active
+        .as_ref()
+        .filter(|hint| matches.contains(hint))
+        .cloned()
+        .or_else(|| (matches.len() == 1).then(|| matches[0].clone()))
+}
+
 fn actual_active_profile(db: &Db) -> Option<String> {
-    let actual = read_auth_value(&current_file(AUTH_FILE))?;
-    active_for_auth(db, &actual)
+    active_for_files(db, &ProfileFiles::read(&codex_dir()).ok()?)
+}
+
+fn active_for_files(db: &Db, files: &ProfileFiles) -> Option<String> {
+    if files.auth.is_none() {
+        return matching_relay(db, files);
+    }
+    let actual = validate_official_files(files).ok()?;
+    let provider = provider_identity_from_text(files.config_text().ok()?).ok()?;
+    resolve_desktop_auth_profile(db, &actual, &provider)
 }
 
 fn active_for_auth(db: &Db, actual: &Value) -> Option<String> {
+    let provider = provider_identity(&codex_dir()).ok()?;
+    resolve_desktop_auth_profile(db, actual, &provider)
+}
+
+fn resolve_desktop_auth_profile(db: &Db, actual: &Value, provider: &toml::Value) -> Option<String> {
     let profiles: Vec<(&str, Value)> = db
         .profiles
         .keys()
+        .filter(|name| !is_relay_profile(db, name))
         .filter_map(|name| {
-            read_auth_value(&profile_path(name).join(AUTH_FILE)).map(|auth| (name.as_str(), auth))
+            let dir = profile_path(name);
+            let auth = read_auth_value(&dir.join(AUTH_FILE))?;
+            if !auth_identities_match(actual, &auth) || provider_identity(&dir).ok()?.ne(provider) {
+                return None;
+            }
+            Some((name.as_str(), auth))
         })
         .collect();
     resolve_active_profile(
@@ -1796,7 +1889,7 @@ fn start_web_first_login(
                                 login.message = "ChatGPT web session confirmed. Preparing Codex authorization in the same window...".to_string();
                             }
                         }
-                        let preparation = prepare_current_for_new_login(&run_id);
+                        let preparation = prepare_current_for_new_login(&app, &run_id);
                         if let Ok(mut login) = managed_login.lock() {
                             if login.run_id.as_deref() == Some(run_id.as_str()) {
                                 login.preparing_current = false;
@@ -2437,8 +2530,10 @@ fn run_isolated_five_hour_probe(
     let result = (|| -> Result<String, String> {
         let source_auth = profile_path(profile_name).join(AUTH_FILE);
         let stored = read_auth_value(&source_auth).ok_or("Cannot read profile auth.json.")?;
-        let desktop = read_auth_value(&current_file(AUTH_FILE))
-            .filter(|actual| can_use_desktop_auth(actual, &stored));
+        let desktop = read_auth_value(&current_file(AUTH_FILE)).filter(|actual| {
+            can_use_desktop_auth(actual, &stored)
+                && ensure_same_provider(&codex_dir(), &profile_path(profile_name)).is_ok()
+        });
         let selected_account_is_active = desktop.is_some();
 
         let probe_auth = probe_dir.join(AUTH_FILE);
@@ -2658,6 +2753,9 @@ fn start_five_hour_window_for_profile(
     if !db.profiles.contains_key(profile_name) || !profile_files_complete(profile_name) {
         return Err("The selected profile is missing or incomplete.".to_string());
     }
+    if is_relay_profile(&db, profile_name) {
+        return Err("中转站不支持固定 5h 额度 / Relay profiles have no 5h quota.".into());
+    }
     let account_id = session_from_auth(&profile_path(profile_name).join(AUTH_FILE))
         .account_id
         .ok_or_else(|| "The selected profile has no account ID.".to_string())?;
@@ -2810,7 +2908,12 @@ fn view_for_profile(meta: &ProfileMeta, active: Option<&String>) -> ProfileView 
     let base = profile_path(&meta.name);
     let auth_path = base.join(AUTH_FILE);
     let config_path = base.join(CONFIG_FILE);
-    let session = session_from_auth(&auth_path);
+    let relay = meta.source.as_deref() == Some("relay");
+    let session = if relay {
+        SessionInfo::default()
+    } else {
+        session_from_auth(&auth_path)
+    };
     ProfileView {
         name: meta.name.clone(),
         active: active == Some(&meta.name),
@@ -2828,7 +2931,11 @@ fn view_for_profile(meta: &ProfileMeta, active: Option<&String>) -> ProfileView 
         updated: meta.updated_at.clone(),
         auth_size: file_size_label(&auth_path),
         config_size: file_size_label(&config_path),
-        auth_text: read_text(&auth_path),
+        auth_text: if relay {
+            String::new()
+        } else {
+            fs::read_to_string(&auth_path).unwrap_or_default()
+        },
         config_text: read_text(&config_path),
         source: meta.source.clone(),
         product_id: meta.product_id.clone(),
@@ -3474,47 +3581,92 @@ fn open_managed_login_window(
     Ok(())
 }
 
-fn prepare_current_for_new_login(run_id: &str) -> Result<String, String> {
-    let stop_message = hard_stop_codex_app()?;
-    let mut db = match load_db() {
-        Ok(db) => db,
-        Err(error) => return Err(error),
-    };
-    db.active = actual_active_profile(&db);
-    if db.active.is_none() && current_files_complete() {
-        let session = session_from_auth(&current_file(AUTH_FILE));
-        let base = session.name.or(session.email).or(session.account_id)
-            .unwrap_or_else(|| format!("Codex_Profile_{}", now_stamp()));
-        let name = unique_profile_name(&base)?;
-        save_current_to_profile(&name)?;
-        db = load_db()?;
-    }
-    let previous_active = db.active.clone();
-    let mut saved_message = "No active profile was saved.".to_string();
-    if let Some(active_name) = previous_active.as_deref() {
-        if db.profiles.contains_key(active_name) && current_files_complete() {
-            save_current_to_profile(active_name)?;
-            saved_message = format!("Saved active profile: {active_name}.");
+fn save_before_change(
+    db: &Db,
+    live: &ProfileFiles,
+    target: Option<&str>,
+) -> Result<Option<String>, String> {
+    let current = active_for_files(db, live);
+    if let Some(name) = current.as_deref() {
+        // A freshly imported relay can already match the live config. Never
+        // overwrite what the user just pasted with their desktop preferences.
+        if Some(name) != target {
+            save_profile_snapshot(name, live)?;
         }
+        return Ok(current);
     }
-    let backup_dir = backup_current("before-new-login", false)?;
-    let backup_message = match backup_dir.as_deref() {
-        Some(path) => format!("Backed up current config to {}.", path.display()),
-        None => "No current auth/config files were available to back up.".to_string(),
-    };
+    // The legacy relay mode could leave a mixed pair. Keep it in the backup
+    // only, never create a new official profile from it.
+    if live.auth.is_none()
+        || contains_relay_token(live.config_text()?)?
+        || matching_relay(db, live).is_some()
+    {
+        return Ok(None);
+    }
+    if target.is_some_and(|name| !is_relay_profile(db, name)) {
+        // An explicit return to an official profile can repair an unknown pair.
+        return Ok(None);
+    }
+    let auth = validate_official_files(live)?;
+    let session = session_from_auth_value(&auth);
+    let base = session
+        .name
+        .or(session.email)
+        .or(session.account_id)
+        .unwrap_or_else(|| format!("Codex_Profile_{}", now_stamp()));
+    let name = unique_profile_name(&base)?;
+    save_profile_snapshot(&name, live)?;
+    Ok(Some(name))
+}
+
+fn prepare_login_files(run_id: &str) -> Result<String, String> {
+    let db = load_db()?;
+    let live = ProfileFiles::read(&codex_dir())?;
+    let previous_active = save_before_change(&db, &live, None)?;
+    let relay = contains_relay_token(live.config_text()?)?
+        || matching_relay(&db, &live).is_some()
+        || previous_active
+            .as_deref()
+            .is_some_and(|name| is_relay_profile(&db, name));
+    let backup = live.backup(&backups_dir(), "before-new-login")?;
+    let verified = backup.read(&backups_dir())?;
     save_login_recovery(&LoginRecoveryRecord {
-        run_id: run_id.to_string(),
-        backup_dir,
+        run_id: run_id.to_owned(),
+        backup_dir: Some(backup.path(&backups_dir())?),
+        backup: Some(backup),
         previous_active,
         pending_profile_name: None,
     })?;
-    let auth_path = current_file(AUTH_FILE);
-    if auth_path.exists() {
-        fs::remove_file(&auth_path).map_err(|error| {
-            format!("Failed to clear the current auth file before login: {error}")
-        })?;
+    // An official login started from a relay must not inherit its provider/key.
+    let login = ProfileFiles {
+        auth: None,
+        config: if relay { None } else { live.config },
+    };
+    login.install(&codex_dir(), &verified)?;
+    Ok("Previous desktop files saved and backed up.".to_string())
+}
+
+fn prepare_current_for_new_login(app: &tauri::AppHandle, run_id: &str) -> Result<String, String> {
+    let runtime = app.state::<RuntimeState>();
+    let _guard = runtime
+        .subscription_refresh_lock
+        .lock()
+        .map_err(|_| "Account operation lock is unavailable.".to_string())?;
+    {
+        let login = runtime
+            .managed_login
+            .lock()
+            .map_err(|_| "Login state unavailable.")?;
+        if login.run_id.as_deref() != Some(run_id)
+            || login.terminal
+            || load_switch_recovery()?.is_some()
+        {
+            return Err("Login was cancelled or a profile switch is pending.".into());
+        }
     }
-    Ok(format!("{stop_message} {saved_message} {backup_message}"))
+    let stop_message = hard_stop_codex_app()?;
+    let preparation = prepare_login_files(run_id)?;
+    Ok(format!("{stop_message} {preparation}"))
 }
 
 fn cleanup_web_sessions(app: Option<&tauri::AppHandle>) -> Result<(), String> {
@@ -4793,6 +4945,9 @@ async fn cloudbase_admin_upload_profile(
             .profiles
             .get(&profile_name)
             .ok_or_else(|| format!("Profile '{profile_name}' does not exist."))?;
+        if is_relay_profile(&db, &profile_name) {
+            return Err("中转站配置仅供本地使用 / Relay credentials cannot be uploaded.".into());
+        }
         let view = view_for_profile(meta, db.active.as_ref());
         let usage = usage_for_profile(&app, &profile_name).ok();
         let primary_left = usage.as_ref().and_then(|value| value.primary_left);
@@ -4900,6 +5055,80 @@ fn resume_pending_switch(runtime: &RuntimeState) -> Result<bool, String> {
     Ok(true)
 }
 
+fn stage_switch_files(record: &mut SwitchRecoveryRecord) -> Result<(), String> {
+    let db = load_db()?;
+    let live = ProfileFiles::read(&codex_dir())?;
+    if let Some(expected) = record.from_profile.as_deref() {
+        if active_for_files(&db, &live).as_deref() != Some(expected) {
+            return Err(
+                "当前档案已变化，切换已停止 / Source profile changed before saving.".into(),
+            );
+        }
+    }
+    record.from_profile = save_before_change(&db, &live, Some(&record.target_profile))?;
+    if is_relay_profile(&db, &record.target_profile)
+        || record
+            .from_profile
+            .as_deref()
+            .is_some_and(|name| is_relay_profile(&db, name))
+    {
+        record.sync_local_projects = false;
+        record.project_sync = None;
+    }
+    if record.sync_local_projects {
+        match capture_switch_projects(&record.target_profile) {
+            Ok(projects) => record.project_sync = projects,
+            Err(error) => append_diagnostic_log(&format!("project sync capture skipped: {error}")),
+        }
+    }
+    record.backup = Some(live.backup(&backups_dir(), "before-switch")?);
+    set_switch_stage(record, "current-saved")
+}
+
+fn confirm_switch_target(record: &SwitchRecoveryRecord) -> Result<(), String> {
+    let db = load_db()?;
+    if ProfileFiles::read(&codex_dir())? != target_files(&db, &record.target_profile)? {
+        return Err(
+            "桌面文件与目标档案不一致，已暂停启动 / Desktop files differ from target.".into(),
+        );
+    }
+    Ok(())
+}
+
+fn restart_after_failed_switch(runtime: &RuntimeState) -> Result<String, String> {
+    if let Some(record) = load_switch_recovery()? {
+        match record.stage.as_str() {
+            "requested" | "codex-stopped" => {
+                // Desktop files have not been changed yet.
+                clear_switch_recovery()?;
+            }
+            "current-saved" => {
+                let before = record
+                    .backup
+                    .as_ref()
+                    .ok_or("Missing switch backup.")?
+                    .read(&backups_dir())?;
+                let mut db = load_db()?;
+                if ProfileFiles::read(&codex_dir())? != before {
+                    let target = target_files(&db, &record.target_profile)?;
+                    before.install(&codex_dir(), &target)?;
+                }
+                db.active = record.from_profile;
+                save_db(&db)?;
+                clear_switch_recovery()?;
+            }
+            "target-restored" | "projects-checked" => {
+                confirm_switch_target(&record)?;
+                let started = start_codex_app(runtime)?;
+                clear_switch_recovery()?;
+                return Ok(started);
+            }
+            _ => return Err("Unrecognized switch stage. Recovery paused.".into()),
+        }
+    }
+    start_codex_app(runtime)
+}
+
 fn resume_switch_record(
     runtime: &RuntimeState,
     mut record: SwitchRecoveryRecord,
@@ -4926,51 +5155,27 @@ fn resume_switch_record(
         set_switch_stage(&mut record, "codex-stopped")?;
     }
     if record.stage == "codex-stopped" {
-        let _ = backup_current("before-switch", false)?;
-        if record.sync_local_projects {
-            match capture_switch_projects(&record.target_profile) {
-                Ok(projects) => record.project_sync = projects,
-                Err(error) => {
-                    append_diagnostic_log(&format!("project sync capture skipped: {error}"))
-                }
-            }
-        }
-        let db = load_db()?;
-        let actual_auth = read_auth_value(&current_file(AUTH_FILE));
-        let source_matches = record.from_profile.as_deref().is_some_and(|name| {
-            let expected_auth = read_auth_value(&profile_path(name).join(AUTH_FILE));
-            match (actual_auth.as_ref(), expected_auth.as_ref()) {
-                (Some(actual), Some(expected)) => auth_identities_match(actual, expected),
-                _ => false,
-            }
-        });
-        append_diagnostic_log(&format!(
-            "profile switch source identity verified={} from={:?} target={}",
-            source_matches, record.from_profile, record.target_profile
-        ));
-        if let Some(active_name) = record.from_profile.as_deref() {
-            if source_matches && db.profiles.contains_key(active_name) && current_files_complete() {
-                save_current_to_profile(active_name)?;
-            } else if !source_matches {
-                append_diagnostic_log(
-                    "stale source profile skipped; saved credentials were left intact",
-                );
-            }
-        }
-        set_switch_stage(&mut record, "current-saved")?;
+        stage_switch_files(&mut record)?;
+    }
+    if record.backup.is_none()
+        && matches!(
+            record.stage.as_str(),
+            "target-restored" | "projects-checked"
+        )
+        && is_relay_profile(&load_db()?, &record.target_profile)
+    {
+        record.stage = "current-saved".into();
+        record.sync_local_projects = false;
     }
     if record.stage == "current-saved" {
-        let expected = session_from_auth(&profile_path(&record.target_profile).join(AUTH_FILE))
-            .account_id
-            .ok_or("Target profile has no verifiable account identity.")?;
-        restore_profile(&record.target_profile)?;
-        let raw = fs::read_to_string(current_file(AUTH_FILE)).map_err(|error| error.to_string())?;
-        let auth: Value = serde_json::from_str(&raw).map_err(|error| error.to_string())?;
-        validate_auth_account(&auth, &expected)?;
-        append_diagnostic_log(&format!(
-            "profile switch target identity verified=true target={}",
-            record.target_profile
-        ));
+        // Older journals did not record the backup path. Always snapshot before
+        // doing any work that might remove credentials from the desktop.
+        if record.backup.is_none() {
+            record.backup =
+                Some(ProfileFiles::read(&codex_dir())?.backup(&backups_dir(), "before-recovery")?);
+            save_switch_recovery(&record)?;
+        }
+        restore_profile(&record)?;
         set_switch_stage(&mut record, "target-restored")?;
     }
     if record.stage == "target-restored" && record.sync_local_projects {
@@ -4998,6 +5203,7 @@ fn resume_switch_record(
     }
 
     thread::sleep(Duration::from_millis(500));
+    confirm_switch_target(&record)?;
     finish_switch(
         || start_codex_app(runtime).map(|_| ()),
         clear_switch_recovery,
@@ -5030,24 +5236,132 @@ fn recover_before_switch(
     Ok(same_target)
 }
 
+fn validate_relay_config(raw: &str) -> Result<(), String> {
+    let parsed: toml::Table = raw
+        .trim_start_matches('\u{feff}')
+        .parse()
+        .map_err(|_| "配置格式有误，请粘贴完整的 config.toml / Invalid config.toml.".to_string())?;
+    if parsed.is_empty() {
+        return Err("请粘贴 config.toml 内容 / Paste config.toml content.".into());
+    }
+    core::auth_files::require_file_store(raw)
+}
+
+fn is_relay_profile(db: &Db, name: &str) -> bool {
+    db.profiles
+        .get(name)
+        .is_some_and(|meta| meta.source.as_deref() == Some("relay"))
+}
+
+fn install_relay_profile(
+    directory: &Path,
+    db: &mut Db,
+    raw: &str,
+    save: impl FnOnce(&Db) -> Result<(), String>,
+) -> Result<String, String> {
+    validate_relay_config(raw)?;
+    let mut index = 1;
+    let mut name = format!("中转{index}");
+    while db.profiles.contains_key(&name) || directory.join(&name).exists() {
+        index += 1;
+        name = format!("中转{index}");
+    }
+    storage::private_dir(directory).map_err(|e| e.to_string())?;
+    let temporary = directory.join(format!(".relay-{}", Uuid::new_v4().simple()));
+    let destination = directory.join(&name);
+    let write = (|| -> Result<(), String> {
+        storage::private_dir(&temporary).map_err(|e| e.to_string())?;
+        storage::private_file(&temporary.join(CONFIG_FILE))
+            .and_then(|mut f| {
+                f.write_all(raw.as_bytes())?;
+                f.sync_all()
+            })
+            .map_err(|e| e.to_string())?;
+        fs::rename(&temporary, &destination).map_err(|e| e.to_string())?;
+        Ok(())
+    })();
+    if let Err(error) = write {
+        let _ = fs::remove_dir_all(&temporary);
+        return Err(error);
+    }
+    let now = now_text();
+    db.profiles.insert(
+        name.clone(),
+        ProfileMeta {
+            name: name.clone(),
+            created_at: now.clone(),
+            updated_at: now,
+            source: Some("relay".into()),
+            product_id: None,
+            order_id: None,
+            allocation_id: None,
+            entitlement_expires_at: None,
+            subscription_checked_at: None,
+            subscription_active_until: None,
+            web_session_id: None,
+        },
+    );
+    if let Err(error) = save(db) {
+        db.profiles.remove(&name);
+        let _ = fs::remove_dir_all(&destination);
+        return Err(error);
+    }
+    Ok(name)
+}
+
+#[tauri::command]
+async fn import_relay_profile(
+    app: tauri::AppHandle,
+    config_text: String,
+) -> Result<AppSnapshot, String> {
+    let worker_app = app.clone();
+    let name = tauri::async_runtime::spawn_blocking(move || {
+        let runtime = worker_app.state::<RuntimeState>();
+        let _guard = runtime
+            .subscription_refresh_lock
+            .lock()
+            .map_err(|_| "Account operation lock is unavailable.".to_string())?;
+        let login = runtime
+            .managed_login
+            .lock()
+            .map_err(|_| "Login state unavailable".to_string())?;
+        if (login.run_id.is_some() && !login.terminal)
+            || login_recovery_path().exists()
+            || load_switch_recovery()?.is_some()
+        {
+            return Err(
+                "请先完成或恢复当前授权或切换 / Finish the pending login or switch first.".into(),
+            );
+        }
+        drop(login);
+        let mut db = load_db()?;
+        install_relay_profile(&profiles_dir(), &mut db, &config_text, save_db)
+    })
+    .await
+    .map_err(|_| "Profile import worker failed.".to_string())??;
+    // Deploy the relay config even when the current config already matches it.
+    switch_profile_impl(app, name.clone(), true).await.map_err(|error| {
+        format!("档案 '{name}' 已保存，切换未完成，可从卡片重试 / Profile saved; retry activation from its card. {error}")
+    })
+}
+
 #[tauri::command]
 async fn switch_profile(
     app: tauri::AppHandle,
     profile_name: String,
 ) -> Result<AppSnapshot, String> {
+    switch_profile_impl(app, profile_name, false).await
+}
+
+async fn switch_profile_impl(
+    app: tauri::AppHandle,
+    profile_name: String,
+    force_restore: bool,
+) -> Result<AppSnapshot, String> {
     let worker_app = app.clone();
     let requested_profile = profile_name.clone();
     let switch_result = tauri::async_runtime::spawn_blocking(move || {
         let runtime = worker_app.state::<RuntimeState>();
-        {
-            let login = runtime
-                .managed_login
-                .lock()
-                .map_err(|_| "Login state unavailable")?;
-            if login.run_id.is_some() && !login.terminal {
-                return Err("Finish or cancel the active login before switching profiles.".into());
-            }
-        }
         // Switching must not overlap usage auth writeback or isolated CLI probes.
         append_diagnostic_log(&format!(
             "profile switch waiting for account operation lock target={requested_profile}"
@@ -5059,6 +5373,18 @@ async fn switch_profile(
         append_diagnostic_log(&format!(
             "profile switch account operation lock acquired target={requested_profile}"
         ));
+        {
+            let login = runtime
+                .managed_login
+                .lock()
+                .map_err(|_| "Login state unavailable")?;
+            if login.run_id.is_some() && !login.terminal {
+                return Err("Finish or cancel the active login before switching profiles.".into());
+            }
+        }
+        if login_recovery_path().exists() {
+            return Err("Finish or recover the active login before switching profiles.".into());
+        }
         // Restored credentials alone do not imply that project sync and startup completed.
         if recover_before_switch(load_switch_recovery()?, &requested_profile, |record| {
             resume_switch_record(&runtime, record)
@@ -5069,11 +5395,9 @@ async fn switch_profile(
         if !db.profiles.contains_key(&requested_profile) {
             return Err(format!("Profile '{}' was not found.", requested_profile));
         }
-        if !profile_files_complete(&requested_profile) {
-            return Err(format!("Profile '{}' is incomplete.", requested_profile));
-        }
+        target_files(&db, &requested_profile)?;
         let actual_active = actual_active_profile(&db);
-        if actual_active.as_deref() == Some(requested_profile.as_str()) {
+        if !force_restore && actual_active.as_deref() == Some(requested_profile.as_str()) {
             if db.active != actual_active {
                 db.active = actual_active;
                 save_db(&db)?;
@@ -5082,7 +5406,9 @@ async fn switch_profile(
         }
 
         let record = SwitchRecoveryRecord {
-            from_profile: actual_active,
+            // Never use a newly imported target as the source of a writeback.
+            backup: None,
+            from_profile: actual_active.filter(|name| name != &requested_profile),
             target_profile: requested_profile,
             stage: "requested".to_string(),
             started_at: Utc::now().to_rfc3339(),
@@ -5108,8 +5434,8 @@ async fn switch_profile(
                 match resume_pending_switch(&runtime) {
                     Ok(_) => Ok(()),
                     Err(retry_error) => {
-                        // Never leave Codex silently closed after a recoverable command error.
-                        let restart_result = start_codex_app(&runtime);
+                        // Never start Codex on a partially restored pair.
+                        let restart_result = restart_after_failed_switch(&runtime);
                         Err(format!(
                             "{first_error}; retry failed: {retry_error}; fallback restart: {:?}",
                             restart_result.err()
@@ -5150,7 +5476,7 @@ fn start_desktop_browser_login(
                 login.message = "Saving the current profile and preparing desktop browser login...".into();
             }
             let original_signature = core::auth_files::signature(&codex_dir()).ok();
-            let prepared = prepare_current_for_new_login(&run_id);
+            let prepared = prepare_current_for_new_login(&app, &run_id);
             if let Ok(mut login) = managed_login.lock() { login.preparing_current = false; }
             prepared?;
             {
@@ -5199,6 +5525,9 @@ async fn login_new_account(
     default_browser: Option<bool>,
 ) -> Result<CommandResult, String> {
     core::auth_files::check_store(&codex_dir())?;
+    if load_switch_recovery()?.is_some() || login_recovery_path().exists() {
+        return Err("请先完成上次切换或登录恢复 / Pending profile recovery.".into());
+    }
     let run_id = Uuid::new_v4().simple().to_string();
     {
         let mut login = state
@@ -5278,14 +5607,28 @@ async fn refresh_profile_usage(
     app: tauri::AppHandle,
     state: State<'_, RuntimeState>,
     profile_name: String,
-) -> Result<ProfileUsage, String> {
+) -> Result<UsageReading, String> {
     let task_name = profile_name.clone();
     let subscription_refresh_lock = Arc::clone(&state.subscription_refresh_lock);
     tauri::async_runtime::spawn_blocking(move || {
-        let _guard = subscription_refresh_lock
+        let guard = subscription_refresh_lock
             .lock()
             .map_err(|_| "Subscription refresh lock is unavailable.".to_string())?;
-        usage_for_profile(&app, &profile_name)
+        let db = load_db()?;
+        if !db.profiles.contains_key(&profile_name) {
+            return Err("Profile not found.".into());
+        }
+        if is_relay_profile(&db, &profile_name) {
+            let raw = fs::read_to_string(profile_path(&profile_name).join(CONFIG_FILE))
+                .map_err(|_| "无法读取中转站配置 / Cannot read relay config.toml.".to_string())?;
+            // The relay request is read-only. Don't make switches wait on its network I/O.
+            drop(guard);
+            return Ok(UsageReading::Relay {
+                profile_name,
+                relay: services::relay::usage(&raw)?,
+            });
+        }
+        usage_for_profile(&app, &profile_name).map(UsageReading::Subscription)
     })
     .await
     .map_err(|error| format!("Usage refresh task failed for {task_name}: {error}"))?
@@ -5450,6 +5793,74 @@ fn save_current_as_new(
     app_snapshot(Some(state))
 }
 
+fn rename_profile_in(
+    directory: &Path,
+    db: &mut Db,
+    old_name: &str,
+    proposed: &str,
+    save: impl FnOnce(&Db) -> Result<(), String>,
+) -> Result<String, String> {
+    let name = proposed.trim();
+    let stem = name.split('.').next().unwrap_or_default().to_ascii_uppercase();
+    if name.is_empty() || name.chars().count() > 100 || safe_profile_name(name) != name
+        || name.chars().any(char::is_control) || name.ends_with('.')
+        || matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (stem.len() == 4 && (stem.starts_with("COM") || stem.starts_with("LPT")) && matches!(stem.as_bytes()[3], b'1'..=b'9'))
+    {
+        return Err("名称须为 1–100 个字符，不能包含路径或系统保留字符 / Invalid profile name.".into());
+    }
+    let previous = db.profiles.get(old_name).cloned().ok_or("Profile not found.")?;
+    if name == old_name { return Ok(name.into()); }
+    let folded = name.to_lowercase();
+    if directory.join(name).exists() || db.profiles.keys().any(|key| key.to_lowercase() == folded)
+        || fs::read_dir(directory).map_err(|e| e.to_string())?.any(|entry| entry.is_ok_and(|entry| entry.file_name().to_string_lossy().to_lowercase() == folded))
+    {
+        return Err("此名称已存在，请使用其他名称 / Profile name already exists.".into());
+    }
+    let raw = directory.join(old_name);
+    let source = if raw.exists() { raw } else { directory.join(safe_profile_name(old_name)) };
+    if !fs::symlink_metadata(&source).is_ok_and(|meta| meta.is_dir() && !meta.file_type().is_symlink()) {
+        return Err("Cannot rename a missing or linked profile folder.".into());
+    }
+    let destination = directory.join(name);
+    fs::rename(&source, &destination).map_err(|e| e.to_string())?;
+    let active = db.active.clone();
+    let mut updated = previous.clone();
+    updated.name = name.into();
+    db.profiles.remove(old_name);
+    db.profiles.insert(name.into(), updated);
+    if db.active.as_deref() == Some(old_name) { db.active = Some(name.into()); }
+    if let Err(error) = save(db) {
+        db.profiles.remove(name);
+        db.profiles.insert(old_name.into(), previous);
+        db.active = active;
+        fs::rename(&destination, &source).map_err(|_| "Failed to save name and restore folder. Profile data remains in the new folder.".to_string())?;
+        return Err(error);
+    }
+    Ok(name.into())
+}
+
+#[tauri::command]
+async fn rename_profile(
+    app: tauri::AppHandle,
+    profile_name: String,
+    new_name: String,
+) -> Result<AppSnapshot, String> {
+    let worker = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let runtime = worker.state::<RuntimeState>();
+        let _guard = runtime.subscription_refresh_lock.lock().map_err(|_| "Account operation lock unavailable.")?;
+        let login = runtime.managed_login.lock().map_err(|_| "Login state unavailable.")?;
+        if (login.run_id.is_some() && !login.terminal) || login_recovery_path().exists() || load_switch_recovery()?.is_some() {
+            return Err("请先完成授权或档案切换 / Finish the pending account operation first.".to_string());
+        }
+        let mut db = load_db()?;
+        rename_profile_in(&profiles_dir(), &mut db, &profile_name, &new_name, save_db)?;
+        Ok::<(), String>(())
+    }).await.map_err(|_| "Rename worker failed.".to_string())??;
+    app_snapshot(Some(app.state::<RuntimeState>()))
+}
+
 #[tauri::command]
 fn delete_profile(
     app: tauri::AppHandle,
@@ -5457,6 +5868,9 @@ fn delete_profile(
     profile_name: String,
 ) -> Result<AppSnapshot, String> {
     let mut db = load_db()?;
+    if load_switch_recovery()?.is_some() || login_recovery_path().exists() {
+        return Err("请先完成档案切换或登录 / Finish profile switch or login first.".into());
+    }
     if !db.profiles.contains_key(&profile_name) {
         return Err(format!("Profile '{profile_name}' does not exist."));
     }
@@ -5685,6 +6099,11 @@ fn set_fixed_window_size(
     height: f64,
 ) -> Result<(), String> {
     let target = LogicalSize::new(width, height);
+    if let (Ok(current), Ok(scale)) = (window.inner_size(), window.scale_factor()) {
+        if current == target.to_physical::<u32>(scale) {
+            return Ok(());
+        }
+    }
     window
         .set_min_size(None::<LogicalSize<f64>>)
         .map_err(|error| error.to_string())?;
@@ -5707,6 +6126,11 @@ fn resize_window(app: tauri::AppHandle, width: f64, height: f64) -> Result<Comma
     let window = app
         .get_webview_window("main")
         .ok_or_else(|| "main window not found".to_string())?;
+    if let (Ok(size), Ok(scale)) = (window.inner_size(), window.scale_factor()) {
+        if size == LogicalSize::new(width, height).to_physical::<u32>(scale) {
+            return Ok(CommandResult::ok("Window size unchanged."));
+        }
+    }
     if let (Ok(size), Ok(scale)) = (window.outer_size(), window.scale_factor()) {
         let requested_height = (height * scale).round() as u32;
         if size.height < requested_height / 2 {
@@ -5870,7 +6294,7 @@ pub fn run() {
                         append_diagnostic_log(&format!(
                             "interrupted profile switch recovery failed: {error}"
                         ));
-                        if let Err(restart_error) = start_codex_app(&runtime) {
+                        if let Err(restart_error) = restart_after_failed_switch(&runtime) {
                             append_diagnostic_log(&format!(
                                 "fallback Codex restart failed: {restart_error}"
                             ));
@@ -6009,6 +6433,7 @@ pub fn run() {
             cloudbase_admin_logout,
             list_profiles,
             switch_profile,
+            import_relay_profile,
             login_new_account,
             get_login_state,
             abort_login_new_account,
@@ -6019,6 +6444,7 @@ pub fn run() {
             finish_login_new_account,
             save_current_as_new,
             delete_profile,
+            rename_profile,
             open_chatgpt_codex,
             open_data_dir,
             open_codex_dir,
@@ -6118,6 +6544,283 @@ mod tests {
     }
 
     #[test]
+    fn provider_change_cannot_be_saved_back_into_an_official_account_profile() {
+        let dir = env::temp_dir().join(format!("csw-provider-{}", Uuid::new_v4()));
+        let current = dir.join("current");
+        let stored = dir.join("saved");
+        fs::create_dir_all(&current).unwrap();
+        fs::create_dir_all(&stored).unwrap();
+        let original = "model = 'official-model'\n";
+        fs::write(stored.join(CONFIG_FILE), original).unwrap();
+        fs::write(
+            current.join(CONFIG_FILE),
+            "model = 'changed-model'\n[projects.synthetic]\ntrust_level = 'trusted'\n",
+        )
+        .unwrap();
+        assert!(ensure_same_provider(&current, &stored).is_ok());
+        fs::write(current.join(CONFIG_FILE), "model_provider = 'OpenAI'\n[model_providers.OpenAI]\nbase_url = 'https://relay.example.test/v1'\nrequires_openai_auth = false\n").unwrap();
+        assert!(ensure_same_provider(&current, &stored).is_err());
+        assert_eq!(
+            fs::read_to_string(stored.join(CONFIG_FILE)).unwrap(),
+            original
+        );
+        fs::write(current.join(CONFIG_FILE), "forced_login_method = 'api'\n").unwrap();
+        assert!(ensure_same_provider(&current, &stored).is_err());
+        fs::write(current.join(CONFIG_FILE), "model = [").unwrap();
+        assert!(ensure_same_provider(&current, &stored).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn relay_without_explicit_selector_still_requires_the_same_endpoint_and_token() {
+        let make = |token: &str, extra: &str| {
+            ProfileFiles {
+            auth: None,
+            config: Some(format!("{extra}\n[model_providers.only]\nbase_url='https://relay.test/v1'\nexperimental_bearer_token='{token}'").into_bytes()),
+        }
+        };
+        let saved = make("one", "");
+        assert!(relay_config_matches(&make("one", "model='new'"), &saved));
+        assert!(!relay_config_matches(&make("other", "model='new'"), &saved));
+        assert!(!relay_config_matches(&make("other", ""), &saved));
+    }
+
+    #[test]
+    fn rename_preserves_files_and_metadata_and_rolls_back_failed_index_save() {
+        let root = env::temp_dir().join(format!("csw-rename-{}", Uuid::new_v4()));
+        let mut db = Db::default();
+        let old = install_relay_profile(&root, &mut db, "model='relay'", |_| Ok(())).unwrap();
+        db.active = Some(old.clone());
+        fs::write(root.join(&old).join(AUTH_FILE), b"synthetic original bytes").unwrap();
+        let original = ProfileFiles::read(&root.join(&old)).unwrap();
+        let metadata = serde_json::to_value(&db.profiles[&old]).unwrap();
+        for invalid in ["", "../outside", "bad/name", "CON", "COM1.txt", "name.", "bad\nname"] {
+            assert!(rename_profile_in(&root, &mut db, &old, invalid, |_| panic!("must not save")).is_err());
+            assert!(root.join(&old).is_dir());
+        }
+        assert!(rename_profile_in(&root, &mut db, &old, "新名称", |_| Err("index unavailable".into())).is_err());
+        assert!(ProfileFiles::read(&root.join(&old)).unwrap() == original);
+        assert_eq!(db.active.as_deref(), Some(old.as_str()));
+        rename_profile_in(&root, &mut db, &old, "新名称", |_| Ok(())).unwrap();
+        assert!(ProfileFiles::read(&root.join("新名称")).unwrap() == original);
+        assert!(!root.join(&old).exists());
+        let mut after = serde_json::to_value(&db.profiles["新名称"]).unwrap();
+        after["name"] = metadata["name"].clone();
+        assert_eq!(after, metadata);
+        assert_eq!(db.active.as_deref(), Some("新名称"));
+        fs::create_dir(root.join("Taken")).unwrap();
+        assert!(rename_profile_in(&root, &mut db, "新名称", "taken", |_| Ok(())).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn relay_import_preserves_config_and_names_without_an_auth_file() {
+        let dir = env::temp_dir().join(format!("csw-relay-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let mut db = Db::default();
+        db.active = Some("original".into());
+        let raw = "# synthetic config\nmodel_provider = \"relay\"\n[model_providers.relay]\nname = \"test\"\nbase_url = \"https://relay.example.test/v1\"\n";
+        let name = install_relay_profile(&dir, &mut db, raw, |db| {
+            assert_eq!(db.active.as_deref(), Some("original"));
+            assert_eq!(db.profiles.len(), 1);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(name, "中转1");
+        assert_eq!(
+            fs::read_to_string(dir.join(&name).join(CONFIG_FILE)).unwrap(),
+            raw
+        );
+        assert!(!dir.join(&name).join(AUTH_FILE).exists());
+        let second = install_relay_profile(&dir, &mut db, raw, |_| Ok(())).unwrap();
+        assert_eq!(second, "中转2");
+        fs::create_dir(dir.join("中转3")).unwrap();
+        assert_eq!(
+            install_relay_profile(&dir, &mut db, raw, |_| Ok(())).unwrap(),
+            "中转4"
+        );
+        let mut reserved = db.profiles[&name].clone();
+        reserved.name = "中转5".into();
+        db.profiles.insert("中转5".into(), reserved);
+        assert_eq!(
+            install_relay_profile(&dir, &mut db, raw, |_| Ok(())).unwrap(),
+            "中转6"
+        );
+        assert_eq!(db.active.as_deref(), Some("original"));
+        assert_eq!(db.profiles[&name].source.as_deref(), Some("relay"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn relay_import_rejects_invalid_toml_and_rolls_back_registry_failure() {
+        let dir = env::temp_dir().join(format!("csw-relay-fail-{}", Uuid::new_v4()));
+        let mut db = Db::default();
+        for raw in [
+            "",
+            "# comment only",
+            "{\"tokens\":",
+            "model = [",
+            "model = 1\nmodel = 2",
+        ] {
+            assert!(install_relay_profile(&dir, &mut db, raw, |_| panic!(
+                "Must not save invalid input"
+            ))
+            .is_err());
+            assert!(!dir.exists());
+        }
+        assert!(
+            install_relay_profile(&dir, &mut db, "model = 'test'", |_| Err(
+                "simulated DB failure".into()
+            ))
+            .is_err()
+        );
+        assert!(db.profiles.is_empty());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn isolated_relay_round_trip_and_login_recovery() {
+        // Use a separate process so overrides never affect concurrent tests.
+        const TEST_DIR: &str = "CSW_TEST_RELAY_ROOT";
+        let Some(root) = env::var_os(TEST_DIR) else {
+            let dir = env::temp_dir().join(format!("csw-roundtrip-{}", Uuid::new_v4()));
+            let status = Command::new(env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tests::isolated_relay_round_trip_and_login_recovery",
+                ])
+                .env(TEST_DIR, &dir)
+                .env("CODEX_HOME", dir.join("desktop"))
+                .env("CODEX_SWITCH_DATA_DIR", dir.join("data"))
+                .status()
+                .unwrap();
+            assert!(status.success());
+            fs::remove_dir_all(dir).unwrap();
+            return;
+        };
+        let root = PathBuf::from(root);
+        assert_eq!(codex_dir(), root.join("desktop"));
+        assert_eq!(locate_data_dir(), root.join("data"));
+        fs::create_dir_all(codex_dir()).unwrap();
+        let desktop = codex_dir();
+        let original = workspace_auth("first").to_string();
+        let original_config = "model = 'official'\n";
+        fs::write(desktop.join(AUTH_FILE), &original).unwrap();
+        fs::write(desktop.join(CONFIG_FILE), original_config).unwrap();
+        save_current_to_profile("official").unwrap();
+        let other = workspace_auth("second").to_string();
+        fs::write(desktop.join(AUTH_FILE), &other).unwrap();
+        fs::write(desktop.join(CONFIG_FILE), "model = 'second'").unwrap();
+        save_current_to_profile("second").unwrap();
+        let second = ProfileFiles::read(&desktop).unwrap();
+        let mut fresh = workspace_auth("first");
+        fresh["last_refresh"] = serde_json::json!("rotated");
+        fs::write(
+            desktop.join(AUTH_FILE),
+            serde_json::to_string_pretty(&fresh).unwrap(),
+        )
+        .unwrap();
+        fs::write(desktop.join(CONFIG_FILE), "model = 'official-new'\n").unwrap();
+        let before = ProfileFiles::read(&desktop).unwrap();
+        let mut db = load_db().unwrap();
+        let relay = "model_provider='gateway'\n[model_providers.gateway]\nbase_url='https://relay.test/v1'\nexperimental_bearer_token='sk-synthetic'\n";
+        let first = install_relay_profile(&profiles_dir(), &mut db, relay, save_db).unwrap();
+        let next = install_relay_profile(
+            &profiles_dir(),
+            &mut db,
+            &relay.replace("synthetic", "second"),
+            save_db,
+        )
+        .unwrap();
+        let switch = |destination: &str| {
+            let mut record = SwitchRecoveryRecord {
+                backup: None,
+                from_profile: actual_active_profile(&load_db().unwrap()),
+                target_profile: destination.into(),
+                stage: "codex-stopped".into(),
+                started_at: now_text(),
+                sync_local_projects: true,
+                project_sync: None,
+            };
+            stage_switch_files(&mut record).unwrap();
+            let resumed = load_switch_recovery().unwrap().unwrap();
+            assert!(!resumed.sync_local_projects);
+            assert!(
+                resumed
+                    .backup
+                    .as_ref()
+                    .unwrap()
+                    .read(&backups_dir())
+                    .unwrap()
+                    == ProfileFiles::read(&desktop).unwrap()
+            );
+            restore_profile(&resumed).unwrap();
+            confirm_switch_target(&resumed).unwrap();
+            clear_switch_recovery().unwrap();
+            assert_eq!(
+                actual_active_profile(&load_db().unwrap()).as_deref(),
+                Some(destination)
+            );
+        };
+        switch(&first);
+        assert!(!desktop.join(AUTH_FILE).exists());
+        assert_eq!(
+            fs::read_to_string(desktop.join(CONFIG_FILE)).unwrap(),
+            relay
+        );
+        assert!(ProfileFiles::read(&profile_path("official")).unwrap() == before);
+        assert!(save_current_to_profile("official").is_err());
+        let edited = format!("model='edited'\n{relay}");
+        fs::write(desktop.join(CONFIG_FILE), &edited).unwrap();
+        switch(&next);
+        assert!(!desktop.join(AUTH_FILE).exists());
+        assert_eq!(
+            fs::read_to_string(profile_path(&first).join(CONFIG_FILE)).unwrap(),
+            edited
+        );
+        assert!(!profile_path(&first).join(AUTH_FILE).exists());
+        let during = ProfileFiles::read(&desktop).unwrap();
+        prepare_login_files("trial").unwrap();
+        assert!(ProfileFiles::read(&desktop).unwrap() == ProfileFiles::default());
+        fs::write(desktop.join(AUTH_FILE), "cancelled").unwrap();
+        restore_pending_login_recovery().unwrap();
+        assert!(ProfileFiles::read(&desktop).unwrap() == during);
+        switch("second");
+        assert!(ProfileFiles::read(&desktop).unwrap() == second);
+        switch(&first);
+        switch("official");
+        assert!(ProfileFiles::read(&desktop).unwrap() == before);
+        // Simulate the previous release: relay config alongside real OAuth.
+        fs::write(desktop.join(CONFIG_FILE), &edited).unwrap();
+        assert!(actual_active_profile(&load_db().unwrap()).is_none());
+        assert!(save_current_to_profile("official").is_err());
+        assert!(save_current_to_profile(&first).is_err());
+        switch(&first);
+        assert!(!desktop.join(AUTH_FILE).exists());
+        switch("official");
+        assert!(ProfileFiles::read(&desktop).unwrap() == before);
+        assert!(ProfileFiles::read(&profile_path("second")).unwrap() == second);
+
+        fs::write(
+            desktop.join(AUTH_FILE),
+            workspace_auth("untracked").to_string(),
+        )
+        .unwrap();
+        let untracked = ProfileFiles::read(&desktop).unwrap();
+        switch(&first);
+        let archived = load_db()
+            .unwrap()
+            .profiles
+            .keys()
+            .filter(|name| ProfileFiles::read(&profile_path(name)).unwrap() == untracked)
+            .count();
+        assert_eq!(archived, 1);
+        assert!(ProfileFiles::read(&profile_path("official")).unwrap() == before);
+        assert!(!desktop.join(AUTH_FILE).exists());
+    }
+
+    #[test]
     fn stale_hint_cannot_select_a_different_workspace_member_for_usage() {
         let first = workspace_auth("a");
         let second = workspace_auth("b");
@@ -6162,6 +6865,7 @@ mod tests {
     fn retry_after_restore_keeps_journal_until_startup_succeeds() {
         for stage in ["target-restored", "projects-checked"] {
             let pending = SwitchRecoveryRecord {
+                backup: None,
                 from_profile: Some("A".into()),
                 target_profile: "B".into(),
                 stage: stage.into(),

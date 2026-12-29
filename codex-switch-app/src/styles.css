@@ -255,20 +255,7 @@ small {
   cursor: default;
 }
 
-#defaultBrowserOption:not([hidden]) {
-  display: flex;
-  align-items: flex-start;
-  gap: 8px;
-  margin: 12px 0;
-  font-size: 13px;
-}
 
-#defaultBrowserLogin {
-  flex: 0 0 auto;
-  width: 16px;
-  height: 16px;
-  margin: 1px 0 0;
-}
 
 .window-actions {
   position: absolute;
@@ -345,7 +332,7 @@ small {
 
 .section-heading {
   align-items: center;
-  margin-bottom: 7px;
+  margin-bottom: 15px;
 }
 
 .section-heading h2 {
@@ -431,7 +418,7 @@ small {
   min-height: 0;
   margin: -6px -16px -14px;
   overflow-y: auto;
-  padding: 10px 18px 10px;
+  padding: 0 18px 10px;
 }
 
 .profile-list.single-column {
@@ -571,14 +558,6 @@ small {
     var(--card-shadow);
 }
 
-.profile-card.selected {
-  border-color: #e4b220;
-  box-shadow:
-    0 0 0 2px rgba(228, 178, 32, 0.24),
-    var(--card-shadow);
-  background: var(--panel-soft);
-}
-
 .profile-card-header {
   display: flex;
   align-items: center;
@@ -598,6 +577,7 @@ small {
   min-width: 0;
 }
 
+.profile-switch-button,
 .profile-config-button,
 .profile-monitor-button {
   width: 25px;
@@ -611,7 +591,8 @@ small {
 .profile-monitor-button { color: var(--muted); }
 .profile-monitor-button.enabled { color: #1e57bd; background: var(--accent-soft); }
 
-.profile-config-button img {
+.profile-switch-button svg,
+.profile-config-button svg {
   width: 16px;
   height: 16px;
   display: block;
@@ -678,6 +659,25 @@ small {
   color: var(--text);
   font-weight: 700;
   text-align: right;
+}
+
+.relay-lines b {
+  font-variant-numeric: tabular-nums;
+}
+
+.relay-status {
+  min-width: 0;
+  line-height: 12px;
+  font-size: 11px;
+  text-align: right;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.relay-status.failed {
+  color: #ac4910;
 }
 
 .profile-lines .five-hour-reset-time[role="button"] {
@@ -1031,7 +1031,25 @@ small {
 
 .single-mode.panel-config .side-body {
   flex: 1;
+  grid-template-rows: minmax(0, 1fr) auto;
   overflow: hidden;
+}
+
+.double-mode.panel-config .side-body {
+  align-content: start;
+}
+
+.delete-profile-button {
+  width: 100%;
+  min-height: 36px;
+  border: 1px solid #f2c4c4;
+  background: #fbe4e4;
+  color: #000000;
+  box-shadow: none;
+}
+
+.delete-profile-button:hover {
+  background: #f6d2d2;
 }
 
 .sidebar-actions {
@@ -1391,6 +1409,51 @@ small {
 .single-config-block {
   min-height: 0;
   height: 100%;
+}
+
+.single-config-block:has(.config-block-header) {
+  grid-template-rows: auto minmax(0, 1fr);
+}
+
+.config-block-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.auth-copy-button {
+  display: inline-flex;
+  align-items: flex-start;
+  justify-content: center;
+  flex: 0 0 20px;
+  width: 20px;
+  height: 16px;
+  min-height: 0;
+  margin-top: 2px;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  color: var(--text);
+  cursor: pointer;
+}
+
+.auth-copy-button svg {
+  display: block;
+  width: 16px;
+  height: 16px;
+}
+
+.auth-copy-button:hover {
+  background: transparent;
+  color: var(--accent);
+}
+
+.auth-copy-button:disabled {
+  opacity: 0.5;
+  cursor: default;
 }
 
 .config-block pre {
@@ -1927,6 +1990,54 @@ small {
   background: #ffffff;
 }
 
+.login-source-control:not([hidden]) {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 2px;
+  padding: 3px;
+  border: 1px solid var(--line);
+  border-radius: var(--inner-radius);
+  background: #eef3f8;
+}
+
+.login-source-control button {
+  min-height: 30px;
+  padding: 0 5px;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.login-source-control button.active {
+  background: var(--panel);
+  color: var(--text);
+  box-shadow: var(--control-shadow);
+}
+
+.relay-auth-input:not([hidden]) {
+  display: block;
+  width: 100%;
+  height: 150px;
+  resize: none;
+  overflow: auto;
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--inner-radius);
+  background: var(--panel-soft);
+  color: var(--text);
+  font: 12px/1.5 Consolas, monospace;
+  text-align: left;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.confirm-dialog .new-profile-error {
+  color: var(--danger);
+  font-size: 12px;
+}
+
 .confirm-choice {
   display: grid;
   grid-template-columns: 1fr 1fr;
@@ -2009,3 +2120,59 @@ small {
 
 .reset-status-confirmed { cursor: pointer; touch-action: none; }
 .reset-status-indicator:focus-visible { outline: 2px solid #69c89a; outline-offset: 4px; }
+
+/* Single-column profile settings have a name row and a separate tab row. */
+.profile-name-control[hidden], .profile-name-label[hidden], .profile-name-input[hidden] { display: none; }
+.profile-name-control { min-width: 0; }
+.profile-name-label, .profile-name-input {
+  width: 100%;
+  min-width: 0;
+  min-height: 32px;
+  padding: 4px 6px;
+  font-size: 13px;
+  font-weight: 700;
+}
+.profile-name-label {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+  text-align: center;
+}
+.profile-name-input { border: 1px solid var(--accent); border-radius: 6px; background: white; color: var(--text); }
+.single-mode.panel-config .side-header { display: grid; grid-template-columns: auto minmax(0, 1fr) 32px; align-items: center; gap: 10px 8px; }
+.single-mode.panel-config .side-title-row { display: contents; }
+.single-mode.panel-config #sideTitle { grid-column: 1; grid-row: 1; }
+.single-mode.panel-config .profile-name-control { grid-column: 2; grid-row: 1; }
+.single-mode.panel-config #closeSideBtn { grid-column: 3; grid-row: 1; }
+.single-mode.panel-config .side-controls { position: static; transform: none; grid-column: 1 / -1; grid-row: 2; }
+.single-mode.panel-config .side-controls:empty { display: none; }
+
+#compactProfilesBtn[aria-pressed="true"] {
+  color: #1e57bd;
+  background: var(--accent-soft);
+}
+
+.compact-profiles {
+  --profile-card-height: 94px;
+}
+
+.compact-profiles .profile-list {
+  grid-auto-rows: auto;
+}
+
+.compact-profiles .profile-card {
+  height: auto;
+}
+
+.compact-profiles .profile-card > .profile-lines:not(.relay-lines) {
+  display: none;
+}
+
+/* Relay cards keep their balance in the compact view. */
+.compact-profiles .relay-lines > div:not(:first-child) {
+  display: none;
+}

@@ -1,6 +1,6 @@
 [package]
 name = "codex-switch-app"
-version = "1.9.4"
+version = "2.1.0"
 description = "Lightweight Codex profile switcher"
 authors = ["Codex Switch"]
 edition = "2021"
@@ -36,3 +36,7 @@ objc2-foundation = { version = "0.3", default-features = false, features = ["std
 objc2-web-kit = { version = "0.3", default-features = false, features = ["std", "block2", "WKWebsiteDataStore", "WKWebsiteDataRecord"] }
 objc2-user-notifications = { version = "0.3", features = ["block2"] }
 
+
+# Keep the desktop dependency baseline, with the upstream macOS focus fix.
+[patch.crates-io]
+wry = { path = "vendor/wry" }

@@ -6,7 +6,7 @@ pub(crate) fn require_file_store(config: &str) -> Result<(), String> {
     let parsed: toml::Table = config
         .trim_start_matches('\u{feff}')
         .parse()
-        .map_err(|e| format!("config.toml is incomplete or invalid: {e}"))?;
+        .map_err(|_| "config.toml is incomplete or invalid.".to_string())?;
     let mode = parsed
         .get("cli_auth_credentials_store")
         .and_then(toml::Value::as_str)
