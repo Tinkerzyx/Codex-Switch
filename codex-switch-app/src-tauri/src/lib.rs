@@ -284,6 +284,10 @@ struct TrayProfile {
     name: String,
     active: bool,
     #[serde(default)]
+    source: Option<String>,
+    #[serde(default)]
+    balance: Option<String>,
+    #[serde(default)]
     primary_left: Option<f64>,
 }
 
@@ -1690,7 +1694,8 @@ window.__cswUsageProbe = "";
     }
     var rateLimit = usage && usage.rate_limit || {};
     var windows = [rateLimit.primary_window, rateLimit.secondary_window].filter(Boolean);
-    var fiveHour = windows.find(function (item) { return Number(item.limit_window_seconds) === 18000; }) || rateLimit.primary_window;
+    var fiveHour = windows.find(function (item) { return Number(item.limit_window_seconds) === 18000; }) ||
+      (rateLimit.primary_window && Number(rateLimit.primary_window.limit_window_seconds) !== 604800 ? rateLimit.primary_window : null);
     var weekly = windows.find(function (item) { return Number(item.limit_window_seconds) === 604800; });
     if (!weekly && rateLimit.secondary_window && rateLimit.secondary_window !== fiveHour) weekly = rateLimit.secondary_window;
     var fiveHourReset = formatReset(fiveHour);
@@ -4285,16 +4290,28 @@ fn refresh_tray_menu(app: &tauri::AppHandle) -> Result<(), String> {
         .ok_or_else(|| "tray icon not found".to_string())?;
     #[cfg(target_os = "macos")]
     {
-        let title = profiles.iter().find(|profile| profile.active)
-            .and_then(|profile| profile.primary_left)
-            .filter(|left| left.is_finite())
-            .map(|left| format!("{:.0}%", left.clamp(0.0, 100.0)))
-            .unwrap_or_else(|| "--%".to_string());
+        let title = tray_profile_title(profiles.iter().find(|profile| profile.active));
         tray.set_title(Some(title)).map_err(|error| error.to_string())?;
     }
     #[cfg(not(target_os = "macos"))]
     tray.set_menu(Some(menu)).map_err(|error| error.to_string())?;
     Ok(())
+}
+
+fn tray_profile_title(profile: Option<&TrayProfile>) -> String {
+    if let Some(profile) = profile {
+        if profile.source.as_deref() == Some("relay") {
+            return profile.balance.as_deref()
+                .and_then(|balance| balance.parse::<f64>().ok())
+                .filter(|balance| balance.is_finite())
+                .map(|balance| format!("${balance:.1}"))
+                .unwrap_or_else(|| "$--".to_string());
+        }
+    }
+    profile.and_then(|profile| profile.primary_left)
+        .filter(|left| left.is_finite())
+        .map(|left| format!("{:.0}%", left.clamp(0.0, 100.0)))
+        .unwrap_or_else(|| "--%".to_string())
 }
 
 #[cfg(target_os = "macos")]
@@ -6523,6 +6540,25 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tray_title_uses_relay_balance_or_official_quota() {
+        for (source, balance, expected) in [
+            ("relay", Some("30.0000"), "$30.0"),
+            ("relay", Some("10.99"), "$11.0"),
+            ("relay", Some("0"), "$0.0"),
+            ("relay", None, "$--"),
+            ("relay", Some("NaN"), "$--"),
+            ("official", Some("30"), "85%"),
+        ] {
+            let profile = TrayProfile {
+                name: "test".into(), active: true, source: Some(source.into()),
+                balance: balance.map(str::to_string), primary_left: Some(85.0),
+            };
+            assert_eq!(tray_profile_title(Some(&profile)), expected);
+        }
+        assert_eq!(tray_profile_title(None), "--%");
+    }
 
     #[test]
     fn active_profile_comes_from_credentials_instead_of_a_migrated_hint() {

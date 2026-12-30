@@ -4,6 +4,25 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 const source=readFileSync(new URL('../src/app.js',import.meta.url),'utf8');
 const commit=source.slice(source.indexOf('function commitProfileName('),source.indexOf('function renderProfileConfig('));
+test('single and double config panels expose profile rename and label relay config.toml',()=>{
+ const render=source.slice(source.indexOf('function renderConfig()'),source.indexOf('function beginProfileNameEdit('));
+ for(const layoutMode of ['single','double']){
+  for(const profileSource of ['relay','official']){
+   const profile={name:'Long profile name',source:profileSource,configText:'model = "test"',authText:'{}'};
+   const label={setAttribute(){}};
+   const ctx=vm.createContext({layoutMode,currentLanguage:'zh-cn',profileNameEdit:null,confirmDialogOpen:false,
+    configViewMode:'auth',deletingProfileName:null,profileSwitchRunning:false,loginWatchTimer:null,
+    els:{sideControls:{},profileNameControl:{},profileNameLabel:label,profileNameInput:{}},
+    getSelectedProfile:()=>profile,escapeHtml:value=>value,t:key=>({auth:'auth.json',config:'config.toml'}[key]||key),authCopyButton:()=>'',
+    showDetachedSidePanel(title,html){ctx.panelHtml=html;},setStatus(){}});
+   vm.runInContext(render,ctx);ctx.renderConfig();
+   assert.equal(ctx.els.profileNameControl.hidden,false);
+   assert.equal(label.textContent,profile.name);
+   assert.match(ctx.panelHtml+ctx.els.sideControls.innerHTML,/auth\.json/);
+   assert.match(ctx.panelHtml+ctx.els.sideControls.innerHTML,/config\.toml/);
+  }
+ }
+});
 test('rename migrates per-profile state after persistence, rejects duplicate submits and retains drafts on failure',async()=>{
  for(const fail of [false,true]){
   let resolve,reject;const calls=[];

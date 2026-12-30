@@ -69,7 +69,7 @@ test('new progress cancels restoration from the preceding request', () => {
 
 test('selecting a profile configuration clears only that profile success marker', () => {
   const p = setup();
-  Object.assign(p.ctx, { scheduleSelectionClear(){}, renderProfiles(){}, renderConfig(){} });
+  Object.assign(p.ctx, { scheduleSelectionClear(){}, renderProfiles(){}, renderConfig(){}, getSelectedProfile(){ return { source: 'official' }; } });
   vm.runInContext(source.slice(source.indexOf('function renderProfileConfig('), source.indexOf('function adminProductLabel(')), p.ctx);
   p.ctx.fiveHourConfirmedProfiles.add('Account');
   p.ctx.fiveHourConfirmedProfiles.add('Other');
