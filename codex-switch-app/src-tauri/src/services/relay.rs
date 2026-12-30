@@ -134,7 +134,18 @@ fn summarize(body: &Value) -> Result<RelayUsage, String> {
         .filter(|v| v.is_object() && body.get("balance").is_none())
         .unwrap_or(body);
     let today = &data["usage"]["today"];
-    let balance = numeric(&data["balance"]);
+    // Quota-limited relay APIs report their remaining USD balance as
+    // `remaining`. Do not interpret token/request quotas as money.
+    let balance = numeric(&data["balance"]).or_else(|| {
+        if data["mode"].as_str() == Some("quota_limited")
+            && data["unit"].as_str().is_some_and(|unit| unit.eq_ignore_ascii_case("USD"))
+            && data["isValid"].as_bool() == Some(true)
+        {
+            numeric(&data["remaining"])
+        } else {
+            None
+        }
+    });
     let today_cost = numeric(&today["actual_cost"]);
     let today_tokens = numeric(&today["total_tokens"]);
     if balance.is_none() && today_cost.is_none() && today_tokens.is_none() {
@@ -234,6 +245,22 @@ mod tests {
             .unwrap()
             .expires_at
             .is_none());
+    }
+
+    #[test]
+    fn valid_usd_quota_remaining_is_reported_as_balance() {
+        let mut body = json!({"isValid": true, "mode": "quota_limited", "unit": "USD", "remaining": 0, "quota": {"remaining": 0}, "usage": {"today": {"actual_cost": 1.25, "total_tokens": 123}}});
+        let result = serde_json::to_value(summarize(&body).unwrap()).unwrap();
+        assert_eq!(result, json!({"balance":"0","todayCost":"1.25","todayTokens":"123","expiresAt":null}));
+        body["balance"] = json!(8.5);
+        assert_eq!(summarize(&body).unwrap().balance.as_deref(), Some("8.5"));
+        body["balance"] = Value::Null;
+        for (field, value) in [("unit", json!("tokens")), ("mode", json!("unlimited")), ("isValid", json!(false))] {
+            let original = body[field].clone();
+            body[field] = value;
+            assert!(summarize(&body).unwrap().balance.is_none());
+            body[field] = original;
+        }
     }
 
     #[test]
