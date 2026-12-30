@@ -23,6 +23,7 @@ function setup() {
     isMockMode: false, usageRefreshRunning: false,
     isProfileMonitored: () => false, setStatus() {}, showToast() {}, applySnapshot() {},
     saveUsageCache() {}, renderProfiles() {}, saveProfileSnapshot() {},
+    updateNativeTray() { ctx.trayUpdates = (ctx.trayUpdates || 0) + 1; },
     console: { warn() {} }, window: { setTimeout(fn) { fn(); } },
     async invokeBackend(command, args) {
       calls.push([command, args?.profileName]);
@@ -42,7 +43,7 @@ test('a newly imported or switched relay requests usage immediately and only kee
     await new Promise(resolve => setImmediate(resolve));
     assert.deepEqual(calls, [[action, undefined], ['refresh_profile_usage', '中转1']]);
     const html = ctx.relayCardLines(relay);
-    assert.match(html, /账户余额.*12\.3400.*今日消费.*>0<.*今日 Token 消耗.*1,234,567.*令牌到期时间.*永久/);
+    assert.match(html, /账户余额.*>\$12\.34<.*今日消费.*>\$0\.00<.*今日 Token 消耗.*1\.23M.*令牌到期时间.*永久/);
     assert.doesNotMatch(html, /usage-bar|套餐|邮箱|重置|额度剩余|five-hour/);
     assert.deepEqual(Object.keys(ctx.usageCache[relay.name].relay).sort(), ['balance', 'expiresAt', 'todayCost', 'todayTokens']);
     assert.doesNotMatch(JSON.stringify(ctx.usageCache), /do-not-cache|primaryLeft/);
@@ -50,6 +51,7 @@ test('a newly imported or switched relay requests usage immediately and only kee
     ctx.applyProfileUsage({ profileName: relay.name, primaryLeft: 0 });
     assert.equal(account.primaryLeft, 70);
     assert.equal(ctx.usageCache[relay.name].relay.balance, '12.3400');
+    assert.ok(ctx.trayUpdates > 0);
   }
 });
 
@@ -64,11 +66,27 @@ test('expired, dated, cached and failed readings are distinct from a permanent k
   assert.equal(ctx.relayExpiry('1800000000'), ctx.relayExpiry('1800000000000'));
   ctx.invokeBackend = async () => { throw new Error('Relay usage HTTP 401.'); };
   await ctx.refreshOneProfileUsage(relay.name, {silent:true});
-  assert.match(ctx.relayCardLines(relay), /12\.3400.*HTTP 401 · 上次查询 \d\d:\d\d/);
+  assert.match(ctx.relayCardLines(relay), /12\.34.*HTTP 401 · 上次查询 \d\d:\d\d/);
   ctx.applyProfileUsage({ profileName: relay.name, relay: { ...payload, expiresAt: '<bad>' } });
   assert.doesNotMatch(ctx.relayCardLines(relay), /HTTP 401|<bad>/);
   ctx.currentLanguage = 'en';
   assert.match(ctx.relayCardLines(relay), /Balance.*Cost today.*Tokens today.*Key expires/);
+});
+
+test('relay balance and spending display exactly two decimals', () => {
+  const { ctx, relay } = setup();
+  ctx.usageCache[relay.name] = { relay: { balance: '30', todayCost: '1.236' } };
+  assert.match(ctx.relayCardLines(relay), /账户余额.*>\$30\.00<.*今日消费.*>\$1\.24</);
+  ctx.usageCache[relay.name].relay = { balance: '0', todayCost: null };
+  assert.match(ctx.relayCardLines(relay), /账户余额.*>\$0\.00<.*今日消费.*>—</);
+});
+
+test('relay tokens use K M G units', () => {
+  const { ctx, relay } = setup();
+  for (const [todayTokens, expected] of [['999', '999'], ['1234', '1.23K'], ['1000000', '1M'], ['1234567890', '1.23G'], ['999999', '1M'], ['0', '0']]) {
+    ctx.usageCache[relay.name] = { relay: { todayTokens } };
+    assert.ok(ctx.relayCardLines(relay).includes('>' + expected + '</b>'));
+  }
 });
 
 test('silent polling skips an inactive unmonitored relay and selecting it restores automatic refresh', async () => {

@@ -71,7 +71,7 @@ test('new profile routes browser and internal login correctly, relay uses import
  });
 
 test('background profile UI changes are deferred and flushed once after editing',()=>{
- const context=vm.createContext({confirmDialogOpen:true,deferredProfileUi:false,profileNameEdit:null});
+ const context=vm.createContext({confirmDialogOpen:true,deferredProfileUi:false,profileNameEdit:null,dragState:null});
  for(const [start,end,call] of [
   ['function renderProfiles(', 'function updateSelectedProfileHint(', 'renderProfiles'],
   ['function updateNativeTray(', 'function invokeWindowCommand(', 'updateNativeTray'],

@@ -54,6 +54,7 @@ test('monitor toggles persist separately per profile and reset the observation b
   const storage = new Map();
   const requests = [];
   const ctx = vm.createContext({
+    profiles: [{ name: 'A' }, { name: 'B' }, { name: 'Relay', source: 'relay' }],
     profileMonitors: {}, monitorBaselines: new Map([['A', 85]]),
     usageCache: { A: { primaryLeft: 85, lastDecreaseAt: 1000000 } },
     currentLanguage: 'zh-cn', profileSwitchRunning: false, loginWatchTimer: null,
@@ -63,6 +64,10 @@ test('monitor toggles persist separately per profile and reset the observation b
     refreshOneProfileUsage(name) { requests.push(name); }
   });
   vm.runInContext(state, ctx);
+  ctx.profileMonitors.Relay = true;
+  assert.equal(ctx.isProfileMonitored('Relay'), false);
+  ctx.toggleProfileMonitor('Relay');
+  assert.deepEqual(requests, []);
   assert.equal(ctx.isProfileMonitored('A'), false);
   ctx.toggleProfileMonitor('A');
   assert.equal(ctx.isProfileMonitored('A'), true);
