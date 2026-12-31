@@ -2000,6 +2000,7 @@ function renderProfiles() {
     var weeklyReset = resetParts.length > 1 ? resetParts.slice(1).join(" | ") : "";
     var relay = profile.source === "relay";
     var usageOnly = profile.source === "oauth_import";
+    var expired = usageOnly && profile.oauthTokenExpired;
     var canStartFiveHour = !relay && !usageOnly && !weeklyOnly && !profile.active && !fiveHourRequestRunning && !isMockMode;
     var activationControl = usageOnly ? '' : profile.active ? '<span class="profile-badge">active</span>' :
       '<button class="profile-switch-button" data-profile-switch="' + escapeHtml(profile.name) +
@@ -2039,17 +2040,20 @@ function renderProfiles() {
       "</b></div>" +
       "</div>" +
       '<div class="usage-strip">' +
+      (expired ? '<div class="usage-row"><strong class="usage-value-primary warn" role="status">' +
+        (currentLanguage === "zh-cn" ? "Token 已过期，请重新导入" : "Token expired. Import a new token.") +
+        '</strong></div>' :
       '  <div class="usage-row"><span class="usage-row-label">' + escapeHtml(t(weeklyOnly ? "weeklyQuota" : "usageLeftCombined")) + '</span>' +
       '    <span class="usage-values">' +
       (monitoring ? '<i class="usage-activity-dot ' + usageActivityState((usageCache[profile.name] || {}).lastDecreaseAt, Date.now()) + '" title="' + usageActivityTime((usageCache[profile.name] || {}).lastDecreaseAt) + '" data-usage-activity="' + escapeHtml(profile.name) + '" role="img" aria-label="' + (currentLanguage === "zh-cn" ? '额度下降：绿点不足1分钟，黄点1至5分钟，蓝点5至10分钟，灰点已满10分钟或尚未检测到' : 'Quota decrease: green under 1 minute, yellow 1–5 minutes, blue 5–10 minutes, gray after 10 minutes or not yet detected') + '"></i>' : "") +
       '<strong class="usage-value-primary ' + usageTone + '">' + usageText + '</strong>' +
       (weeklyOnly ? "" : '      <span class="usage-value-separator">|</span><strong class="usage-value-weekly">' + weeklyUsageText + "</strong>") + "</span>" +
-      "  </div>" +
+      "  </div>") +
       '  <div class="usage-bar">' +
-      (hasWeeklyUsage && !weeklyOnly
+      (hasWeeklyUsage && !weeklyOnly && !expired
         ? '    <div class="usage-layer usage-layer-weekly"><div class="usage-fill usage-fill-weekly" style="width:' + weeklyUsageWidth + '%"></div></div>'
         : "") +
-      '    <div class="usage-layer usage-layer-primary"><div class="usage-fill ' + usageTone + '" style="width:' + usageWidth + '%"></div></div>' +
+      '    <div class="usage-layer usage-layer-primary"><div class="usage-fill ' + usageTone + '" style="width:' + (expired ? 0 : usageWidth) + '%"></div></div>' +
       "  </div>" +
       "</div>");
 
@@ -2580,6 +2584,7 @@ function applyProfileUsage(usage, options) {
     if (shouldRender) renderProfiles();
     return;
   }
+  delete profile.oauthTokenExpired;
   var previousUsage = usageCache[usage.profileName] || {};
   var validPrimary = typeof usage.primaryLeft === "number" && Number.isFinite(usage.primaryLeft);
   var monitoring = isProfileMonitored(usage.profileName);
@@ -2799,6 +2804,9 @@ function requestProfileUsage(profileName) {
       var profile = profiles.find(function (item) { return item.name === profileName; });
       if (profile && profile.source === "relay") {
         profile.relayError = String(error);
+        renderProfiles();
+      } else if (profile && profile.source === "oauth_import" && /access token (?:已过期|expired)/i.test(String(error))) {
+        profile.oauthTokenExpired = true;
         renderProfiles();
       }
       throw error;

@@ -91,6 +91,7 @@ struct ManagedLoginRuntime {
     completed: bool,
     web_session_finished: bool,
     web_session_ready: bool,
+    web_account_id: Option<String>,
     subscription_active_until: Option<String>,
     rollback_started: bool,
     profile_saved: bool,
@@ -1432,46 +1433,6 @@ fn web_subscription_probe_script() -> &'static str {
 window.__cswSubscriptionProbe = "";
 (async function () {
   try {
-    function collectDateCandidates(value, path, output) {
-      if (!value || typeof value !== "object" || output.length >= 40) return;
-      Object.keys(value).forEach(function (key) {
-        var item = value[key];
-        var itemPath = path ? path + "." + key : key;
-        if (/(active.?until|current.?period.?end|renewal.?date|next.?billing|expires?.?at|expiration.?date|end.?date)/i.test(key)) {
-          if (typeof item === "string" || typeof item === "number") {
-            output.push({ path: itemPath, value: String(item) });
-          }
-        }
-        if (item && typeof item === "object") collectDateCandidates(item, itemPath, output);
-      });
-    }
-    function chooseDate(candidates) {
-      var priorities = [
-        /(^|\.)active_until$/i,
-        /(^|\.)current_period_end$/i,
-        /(^|\.)renewal_date$/i,
-        /(^|\.)next_billing_date$/i,
-        /(^|\.)expires_at$/i,
-        /(^|\.)expiration_date$/i,
-        /(^|\.)end_date$/i
-      ];
-      for (var p = 0; p < priorities.length; p += 1) {
-        for (var i = 0; i < candidates.length; i += 1) {
-          if (priorities[p].test(candidates[i].path) && candidates[i].value) return candidates[i].value;
-        }
-      }
-      return "";
-    }
-    function decodeJwtPayload(token) {
-      try {
-        var encoded = String(token || "").split(".")[1] || "";
-        var normalized = encoded.replace(/-/g, "+").replace(/_/g, "/");
-        while (normalized.length % 4) normalized += "=";
-        return JSON.parse(atob(normalized));
-      } catch (_) {
-        return {};
-      }
-    }
     var sessionResponse = await fetch("https://chatgpt.com/api/auth/session", {
       cache: "no-store",
       credentials: "include",
@@ -1483,71 +1444,29 @@ window.__cswSubscriptionProbe = "";
     var accountId = String(session && session.account && session.account.id || "");
     if (!accessToken || !accountId) throw new Error("The web session has no accessToken or accountId");
     var sessionReady = true;
-    // Authentication is sufficient to start OAuth; subscription metadata is optional.
-    window.__cswSubscriptionProbe = JSON.stringify({ ok: false, sessionReady: true });
+    // Slow or unavailable subscription metadata must not delay a successful sign-in.
+    window.__cswSubscriptionProbe = JSON.stringify({ ok: false, sessionReady: true, accountId: accountId });
     if (typeof window.__cswShowLoginTransition === "function") window.__cswShowLoginTransition();
-    var jwtPayload = decodeJwtPayload(accessToken);
-    var authClaims = jwtPayload && jwtPayload["https://api.openai.com/auth"] || {};
-    var urls = [
-      "/backend-api/subscriptions?account_id=" + encodeURIComponent(accountId),
-      "/backend-api/subscriptions",
-      "/backend-api/accounts/" + encodeURIComponent(accountId) + "/subscriptions",
-      "/backend-api/accounts/" + encodeURIComponent(accountId) + "/subscription",
-      "/backend-api/subscription"
-    ];
-    var responses = await Promise.all(urls.map(async function (requestUrl) {
-      var response = await fetch("https://chatgpt.com" + requestUrl, {
-        cache: "no-store",
-        credentials: "include",
-        headers: {
-          accept: "application/json",
-          authorization: "Bearer " + accessToken,
-          "chatgpt-account-id": accountId
-        }
-      });
-      var body = await response.json().catch(function () { return {}; });
-      return { requestUrl: requestUrl, response: response, body: body };
-    }));
-    var attempts = responses.map(function (result) {
-      var body = result.body;
-      return {
-        path: result.requestUrl.split("?")[0],
-        status: result.response.status,
-        keys: body && typeof body === "object" ? Object.keys(body).slice(0, 20) : [],
-        error: String(body && (body.detail || body.error && (body.error.message || body.error) || body.message) || "").slice(0, 240)
-      };
+    var response = await fetch("https://chatgpt.com/backend-api/subscriptions?account_id=" + encodeURIComponent(accountId), {
+      cache: "no-store",
+      credentials: "include",
+      headers: {
+        accept: "application/json",
+        authorization: "Bearer " + accessToken,
+        "chatgpt-account-id": accountId
+      }
     });
-    var selected = responses.find(function (result) { return result.response.ok; }) || responses[0];
-    var subscriptionResponse = selected.response;
-    var subscription = selected.body;
-    if (!subscriptionResponse.ok) {
-      window.__cswSubscriptionProbe = JSON.stringify({
-        ok: false,
-        sessionReady: true,
-        error: "Subscription request returned HTTP " + subscriptionResponse.status,
-        accountId: accountId,
-        sessionKeys: Object.keys(session || {}),
-        sessionAccountKeys: Object.keys(session && session.account || {}),
-        sessionExpires: String(session && session.expires || ""),
-        tokenExpiresAt: jwtPayload && jwtPayload.exp || null,
-        tokenAccountId: String(authClaims && authClaims.chatgpt_account_id || ""),
-        attempts: attempts
-      });
-      return;
-    }
-    var dateCandidates = [];
-    collectDateCandidates(subscription, "", dateCandidates);
+    if (!response.ok) throw new Error("Subscription request returned HTTP " + response.status);
+    var subscription = await response.json();
+    if (subscription.account_id && subscription.account_id !== accountId) throw new Error("Workspace mismatch");
     window.__cswSubscriptionProbe = JSON.stringify({
       ok: true,
       accountId: accountId,
       planType: String(subscription.plan_type || ""),
-      activeUntil: chooseDate(dateCandidates),
-      dateCandidates: dateCandidates,
-      subscriptionKeys: subscription && typeof subscription === "object" ? Object.keys(subscription) : [],
-      attempts: attempts
+      activeUntil: typeof subscription.active_until === "string" ? subscription.active_until : ""
     });
   } catch (error) {
-    window.__cswSubscriptionProbe = JSON.stringify({ ok: false, sessionReady: typeof sessionReady !== "undefined" && sessionReady, error: String(error) });
+    window.__cswSubscriptionProbe = JSON.stringify({ ok: false, sessionReady: !!sessionReady, accountId: accountId, error: String(error) });
   }
 })();
 "started"
@@ -1557,6 +1476,7 @@ window.__cswSubscriptionProbe = "";
 fn probe_web_subscription(
     app: &tauri::AppHandle,
     web_session_id: &str,
+    expected_account: &str,
 ) -> Result<(Option<String>, Option<String>), String> {
     let session_lease = platform::web_session_cleanup::acquire(web_session_id)?;
     let label = format!("subscription-probe-{}", Uuid::new_v4().simple());
@@ -1598,6 +1518,12 @@ fn probe_web_subscription(
             let Some(value) = parse_eval_json(&raw) else {
                 continue;
             };
+            if value["sessionReady"] == true && value.get("error").is_none() {
+                continue;
+            }
+            if value["accountId"].as_str() != Some(expected_account) {
+                return Err("Subscription workspace mismatch.".into());
+            }
             let diagnostic_path = diagnostics_dir().join(format!(
                 "subscription-probe-{}.json",
                 safe_profile_name(web_session_id)
@@ -1609,23 +1535,14 @@ fn probe_web_subscription(
             );
             if value.get("ok").and_then(Value::as_bool) == Some(true) {
                 let active_until =
-                    value_string(&value, "activeUntil").filter(|text| !text.trim().is_empty());
+                    value_string(&value, "activeUntil").filter(|text| parse_subscription_time(text).is_some());
                 let plan_type =
                     value_string(&value, "planType").filter(|text| !text.trim().is_empty());
                 append_diagnostic_log(&format!(
-                    "subscription probe webSession={} account={} plan={:?} activeUntil={:?} keys={}",
+                    "subscription probe webSession={} plan={:?} activeUntil={:?}",
                     web_session_id,
-                    value
-                        .get("accountId")
-                        .and_then(Value::as_str)
-                        .unwrap_or("-"),
                     plan_type,
                     active_until,
-                    value
-                        .get("subscriptionKeys")
-                        .and_then(Value::as_array)
-                        .map(|items| items.len())
-                        .unwrap_or(0)
                 ));
                 return Ok((active_until, plan_type));
             }
@@ -1855,10 +1772,9 @@ fn probe_subscription_in_window_once(
         return Ok(None);
     };
     if web_probe_authenticated(&value) {
-        let active_until =
-            value_string(&value, "activeUntil").filter(|text| !text.trim().is_empty());
-        let plan_type = value_string(&value, "planType").filter(|text| !text.trim().is_empty());
-        return Ok(Some((active_until, plan_type)));
+        let active_until = value_string(&value, "activeUntil")
+            .filter(|text| parse_subscription_time(text).is_some());
+        return Ok(Some((active_until, value_string(&value, "accountId"))));
     }
     Ok(None)
 }
@@ -1912,13 +1828,14 @@ fn start_web_first_login(
                 }
 
                 match probe_subscription_in_window_once(&window) {
-                    Ok(Some((active_until, _plan_type))) => {
+                    Ok(Some((active_until, account_id))) => {
                         if let Ok(mut login) = managed_login.lock() {
                             if login.run_id.as_deref() == Some(run_id.as_str()) {
                                 if login.terminal {
                                     return Ok(());
                                 }
                                 login.subscription_active_until = active_until;
+                                login.web_account_id = account_id;
                                 login.web_session_ready = true;
                                 login.message = "ChatGPT web session confirmed. Preparing isolated OAuth authorization...".to_string();
                             }
@@ -2134,19 +2051,21 @@ fn refresh_profile_subscription_if_due(app: &tauri::AppHandle, profile_name: &st
         }
 
         let refresh_result = if let Some(web_session_id) = meta.web_session_id.as_deref() {
-            probe_web_subscription(app, web_session_id).map(|(active_until, _)| active_until)
+            let account_id = session_from_auth(&auth_path).account_id.ok_or("Missing profile workspace.")?;
+            probe_web_subscription(app, web_session_id, &account_id).map(|(active_until, _)| active_until)
         } else {
             refresh_profile_subscription(profile_name)
         };
         match &refresh_result {
-            Ok(active_until) => {
+            Ok(Some(active_until)) => {
                 if let Some(meta) = db.profiles.get_mut(profile_name) {
                     meta.subscription_checked_at = Some(Utc::now().to_rfc3339());
-                    // A successful response with no date must clear a stale expired date.
-                    meta.subscription_active_until = active_until.clone();
+                    meta.subscription_active_until = Some(active_until.clone());
                 }
                 save_db(&db)?;
             }
+            // Leave the direct workspace metadata lookup due if the web probe has no date.
+            Ok(None) => {}
             Err(error) => {
                 append_diagnostic_log(&format!(
                     "subscription refresh failed profile={profile_name}: {error}"
@@ -2198,24 +2117,22 @@ fn sync_usage_auth(
 fn usage_for_profile(app: &tauri::AppHandle, profile_name: &str) -> Result<ProfileUsage, String> {
     refresh_profile_subscription_if_due(app, profile_name);
     let stored_auth_path = profile_path(profile_name).join(AUTH_FILE);
-    let db = load_db().ok();
-    let meta = db
-        .as_ref()
-        .and_then(|value| value.profiles.get(profile_name).cloned());
+    let db = load_db()?;
+    let meta = db.profiles.get(profile_name).ok_or("Profile not found.")?;
     let current_auth_path = current_file(AUTH_FILE);
     let stored = read_auth_value(&stored_auth_path).ok_or("Cannot read profile auth.json.")?;
-    let usage_only = db.as_ref().is_some_and(|db| is_usage_only_profile(db, profile_name));
-    if usage_only { core::oauth_import::check_expiry(&stored)?; }
-    // Query the same snapshot that resolved the active profile, even if Codex switches.
-    let desktop = read_auth_value(&current_auth_path).filter(|actual| {
-        !usage_only && usage_matches_profile(actual, &stored, profile_name, || {
-            db.as_ref().and_then(|db| active_for_auth(db, actual))
+    let usage_only = is_usage_only_profile(&db, profile_name);
+    let desktop = if usage_only {
+        core::oauth_import::check_expiry(&stored)?;
+        None
+    } else {
+        // Query the same snapshot that resolved the active profile, even if Codex switches.
+        read_auth_value(&current_auth_path).filter(|actual| {
+            usage_matches_profile(actual, &stored, profile_name, || active_for_auth(&db, actual))
         })
-    });
+    };
     let session = session_from_auth_value(desktop.as_ref().unwrap_or(&stored));
-    let mut expires_at = meta
-        .as_ref()
-        .and_then(|item| item.subscription_active_until.clone())
+    let mut expires_at = meta.subscription_active_until.clone()
         .or_else(|| session.subscription_active_until.clone());
     let access_token = session
         .access_token
@@ -2223,9 +2140,9 @@ fn usage_for_profile(app: &tauri::AppHandle, profile_name: &str) -> Result<Profi
     let value = match services::http::usage(&access_token, session.account_id.as_deref()) {
         Ok(value) => value,
         Err(error) => {
-            if let Some(web_session_id) = meta.and_then(|item| item.web_session_id) {
+            if let Some(web_session_id) = meta.web_session_id.as_deref().filter(|_| !usage_only) {
                 append_diagnostic_log(&format!("usage request failed profile={profile_name}; retrying with web session: {error}"));
-                return probe_web_usage(app, profile_name, &web_session_id, expires_at);
+                return probe_web_usage(app, profile_name, web_session_id, expires_at);
             }
             return Err(error);
         }
@@ -2233,7 +2150,7 @@ fn usage_for_profile(app: &tauri::AppHandle, profile_name: &str) -> Result<Profi
 
     // Subscription metadata can be refreshed without a refresh_token. Keep the last
     // confirmed date on transient failure, and avoid extra calls on every monitor tick.
-    let date_due = meta.as_ref().and_then(|m| m.subscription_checked_at.as_deref())
+    let date_due = meta.subscription_checked_at.as_deref()
         .and_then(parse_subscription_time)
         .is_none_or(|checked| Utc::now() - checked >= ChronoDuration::minutes(5));
     if date_due {
@@ -3542,22 +3459,46 @@ fn terminate_process_tree(process_id: u32) {
     platform::terminate_process(process_id);
 }
 
-fn set_managed_login_status(
-    state: &Arc<Mutex<ManagedLoginRuntime>>,
-    run_id: &str,
-    message: impl Into<String>,
-    terminal: bool,
-    failed: bool,
-    completed: bool,
-) {
-    if let Ok(mut login) = state.lock() {
-        if login.run_id.as_deref() == Some(run_id) {
-            login.message = message.into();
-            login.terminal = terminal;
-            login.failed = failed;
-            login.completed = completed;
+impl ManagedLoginRuntime {
+    fn is_pending(&self, run_id: &str) -> bool {
+        self.run_id.as_deref() == Some(run_id) && !self.terminal && !self.rollback_started
+    }
+
+    fn status(&self) -> LoginState {
+        // Never report the desktop credentials as proof of a new authorization.
+        if !self.terminal && self.completed && self.web_session_finished {
+            if let Some(directory) = &self.credential_dir {
+                return login_state_in(directory);
+            }
+        }
+        LoginState {
+            ready: false,
+            signature: None,
+            message: self.message.clone(),
+            terminal: self.terminal,
+            failed: self.failed,
         }
     }
+}
+
+fn cleanup_oauth_directory(directory: PathBuf) {
+    let remove = |path: &Path| match fs::remove_dir_all(path) {
+        Ok(()) => true,
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+    };
+    if remove(&directory) {
+        return;
+    }
+    // On Windows the CLI's database handles may outlive the process exit signal.
+    thread::spawn(move || {
+        for delay in [100, 400, 1000, 3000] {
+            thread::sleep(Duration::from_millis(delay));
+            if remove(&directory) {
+                return;
+            }
+        }
+        append_diagnostic_log("Could not remove the isolated OAuth directory after retries.");
+    });
 }
 
 fn write_app_server_message(stdin: &mut impl Write, value: Value) -> Result<(), String> {
@@ -3616,8 +3557,8 @@ fn open_managed_login_window(
         })
         .on_page_load(move |_window, payload| {
             if let Ok(mut login) = page_login.lock() {
-                if login.run_id.as_deref() == Some(page_run_id.as_str()) && !login.completed {
-                    login.message = format!("Login page loaded: {}", payload.url());
+                if login.is_pending(&page_run_id) && !login.completed {
+                    login.message = format!("Login page loaded: {}", payload.url().host_str().unwrap_or_default());
                 }
             }
         })
@@ -3833,11 +3774,7 @@ fn cancel_managed_login(
     }
 
     if let Some(directory) = credential_dir {
-        if let Err(error) = fs::remove_dir_all(directory) {
-            if error.kind() != std::io::ErrorKind::NotFound {
-                append_diagnostic_log("OAuth import directory cleanup deferred");
-            }
-        }
+        cleanup_oauth_directory(directory);
     }
     let final_message = format!("{reason} The current account was left unchanged.");
     if let Ok(mut login) = managed_login.lock() {
@@ -3948,14 +3885,12 @@ fn spawn_managed_codex_login(
                         }),
                     )?;
                     login_started = true;
-                    set_managed_login_status(
-                        &managed_login,
-                        &run_id,
-                        "Preparing the ChatGPT sign-in page...",
-                        false,
-                        false,
-                        false,
-                    );
+                    if let Ok(mut login) = managed_login.lock() {
+                        if !login.is_pending(&run_id) {
+                            return Ok(());
+                        }
+                        login.message = "Preparing the ChatGPT sign-in page...".into();
+                    }
                     continue;
                 }
 
@@ -3974,14 +3909,15 @@ fn spawn_managed_codex_login(
                         .unwrap_or_default()
                         .to_string();
                     if let Ok(mut login) = managed_login.lock() {
-                        if login.run_id.as_deref() == Some(run_id.as_str()) {
-                            login.login_id = Some(login_id);
-                            login.message = if default_browser {
-                                "Complete OAuth sign-in in your default browser. The current Codex account stays unchanged.".into()
-                            } else {
-                                "Complete sign-in in the Codex Switch login window.".into()
-                            };
+                        if !login.is_pending(&run_id) {
+                            return Ok(());
                         }
+                        login.login_id = Some(login_id);
+                        login.message = if default_browser {
+                            "Complete OAuth sign-in in your default browser. The current Codex account stays unchanged.".into()
+                        } else {
+                            "Complete sign-in in the Codex Switch login window.".into()
+                        };
                     }
                     let url = tauri::Url::parse(auth_url).map_err(|_| "Codex returned an invalid OAuth URL.")?;
                     if url.scheme() != "https" || !matches!(url.host_str(), Some("auth.openai.com" | "chatgpt.com")) {
@@ -3999,13 +3935,12 @@ fn spawn_managed_codex_login(
                     let params = value.get("params").unwrap_or(&Value::Null);
                     if params.get("success").and_then(Value::as_bool) == Some(true) {
                         if let Ok(mut login) = managed_login.lock() {
-                            if login.run_id.as_deref() == Some(run_id.as_str()) {
-                                login.message =
-                                    "Codex authorization completed. Saving the new profile..."
-                                        .to_string();
-                                login.completed = true;
-                                login.web_session_finished = true;
+                            if !login.is_pending(&run_id) {
+                                return Ok(());
                             }
+                            login.message = "Codex authorization completed. Saving the new profile...".into();
+                            login.completed = true;
+                            login.web_session_finished = true;
                         }
                         if let Some(window) = app.get_webview_window(ACCOUNT_LOGIN_ID) {
                             let _ = window.close();
@@ -4032,10 +3967,12 @@ fn spawn_managed_codex_login(
                 true,
             );
         }
-        if let Ok(mut login) = managed_login.lock() {
-            if login.run_id.as_deref() == Some(run_id.as_str()) {
-                login.process_id = None;
-            }
+        let pid = managed_login.lock().ok().and_then(|mut login| {
+            (login.run_id.as_deref() == Some(&run_id)).then(|| login.process_id.take()).flatten()
+        });
+        if let Some(pid) = pid {
+            // A Windows npm shim can have a separate app-server child.
+            terminate_process_tree(pid);
         }
         let _ = child.kill();
         let _ = child.wait();
@@ -5430,7 +5367,7 @@ fn install_oauth_profile_files(
     let (web_session_id, active_until) = web_session
         .map(|(session_id, active_until)| (Some(session_id), active_until))
         .unwrap_or_default();
-    let subscription_checked_at = web_session_id.as_ref().map(|_| Utc::now().to_rfc3339());
+    let subscription_checked_at = active_until.as_ref().map(|_| Utc::now().to_rfc3339());
     let subscription_active_until = active_until.or(session.subscription_active_until);
     let base = safe_profile_name(&session.name.or(session.email).or(session.account_id)
         .unwrap_or_else(|| "OAuth_Profile".into()));
@@ -5688,7 +5625,8 @@ async fn login_new_account(
     thread::spawn(move || {
         for _ in 0..1200 {
             thread::sleep(Duration::from_secs(1));
-            if !timeout_login.lock().ok().is_some_and(|login| login.run_id.as_deref() == Some(&timeout_run) && !login.terminal && !login.completed) {
+            // A successful callback alone does not guarantee that auth.json was written.
+            if !timeout_login.lock().ok().is_some_and(|login| login.is_pending(&timeout_run)) {
                 return;
             }
         }
@@ -5699,23 +5637,13 @@ async fn login_new_account(
 
 #[tauri::command]
 fn get_login_state(state: State<'_, RuntimeState>) -> LoginState {
-    let login = state.managed_login.lock().ok();
-    let directory = login.as_ref().and_then(|login| login.credential_dir.clone()).unwrap_or_else(codex_dir);
-    let mut file_state = login_state_in(&directory);
-    if let Some(login) = login {
-        if login.run_id.is_some() {
-            if !login.message.is_empty() {
-                file_state.message = login.message.clone();
-            }
-            file_state.terminal = login.terminal;
-            file_state.failed = login.failed;
-            if file_state.ready && (!login.completed || !login.web_session_finished) {
-                file_state.ready = false;
-                file_state.signature = None;
-            }
-        }
-    }
-    file_state
+    state.managed_login.lock().map(|login| login.status()).unwrap_or_else(|_| LoginState {
+        ready: false,
+        signature: None,
+        message: "Login state unavailable.".into(),
+        terminal: true,
+        failed: true,
+    })
 }
 
 #[tauri::command]
@@ -5819,8 +5747,17 @@ async fn start_five_hour_window(
 }
 
 #[tauri::command]
-fn finish_login_new_account(
-    app: tauri::AppHandle,
+async fn finish_login_new_account(app: tauri::AppHandle) -> Result<AppSnapshot, String> {
+    // A quota probe can hold the operation lock while waiting for WebView2's UI thread.
+    tauri::async_runtime::spawn_blocking(move || {
+        save_completed_login(&app, app.state::<RuntimeState>())
+    })
+    .await
+    .map_err(|_| "OAuth profile worker failed.".to_string())?
+}
+
+fn save_completed_login(
+    app: &tauri::AppHandle,
     state: State<'_, RuntimeState>,
 ) -> Result<AppSnapshot, String> {
     let _operation = state.subscription_refresh_lock.lock()
@@ -5846,11 +5783,12 @@ fn finish_login_new_account(
         let directory = state.managed_login.lock().map_err(|_| "Login state unavailable")?
             .credential_dir.clone().ok_or("Missing isolated OAuth directory.")?;
         let files = ProfileFiles::read(&directory)?;
+        let saved_account = session_from_auth(&directory.join(AUTH_FILE)).account_id;
         let managed_result = state.managed_login.lock().ok().and_then(|login| {
             login.run_id.clone().map(|run_id| {
                 (
                     run_id,
-                    login.web_session_ready,
+                    login.web_session_ready && saved_account.is_some() && login.web_account_id == saved_account,
                     login.subscription_active_until.clone(),
                 )
             })
@@ -5868,9 +5806,7 @@ fn finish_login_new_account(
         if let Some(process_id) = process_id {
             terminate_process_tree(process_id);
         }
-        if fs::remove_dir_all(directory).is_err() {
-            append_diagnostic_log("Completed OAuth import directory cleanup deferred");
-        }
+        cleanup_oauth_directory(directory);
         let mut snapshot = app_snapshot(Some(state.clone()))?;
         snapshot.added_profile = Some(name);
         Ok(snapshot)
@@ -5889,7 +5825,7 @@ fn finish_login_new_account(
                 .and_then(|login| login.run_id.clone());
             if let Some(run_id) = run_id {
                 let recovery = cancel_managed_login(
-                    &app,
+                    app,
                     &state.managed_login,
                     &run_id,
                     &format!("The new profile could not be saved: {error}"),
@@ -6295,6 +6231,20 @@ fn resize_window(app: tauri::AppHandle, width: f64, height: f64) -> Result<Comma
         }
     }
     let _ = window.set_always_on_top(false);
+    #[cfg(windows)]
+    if let (Ok(Some(monitor)), Ok(mut position), Ok(scale)) =
+        (window.current_monitor(), window.outer_position(), window.scale_factor())
+    {
+        // A single column near the right edge can grow to three columns in one click.
+        let area = monitor.work_area();
+        let size = LogicalSize::new(width, height).to_physical::<u32>(scale);
+        let rightmost = area.position.x + area.size.width.saturating_sub(size.width) as i32;
+        let x = position.x.clamp(area.position.x, rightmost);
+        if position.x != x {
+            position.x = x;
+            let _ = window.set_position(position);
+        }
+    }
     set_fixed_window_size(&window, width, height)?;
 
     Ok(CommandResult::ok("Window resized."))
@@ -6541,6 +6491,13 @@ pub fn run() {
                 );
             } else if id == "tray_exit" {
                 append_diagnostic_log("tray exit requested");
+                let login = &app.state::<RuntimeState>().managed_login;
+                let pending = login.lock().ok().and_then(|state| state.run_id.clone().filter(|id| state.is_pending(id)));
+                if let Some(run_id) = pending {
+                    if cancel_managed_login(app, login, &run_id, "Login cancelled on exit.", false, false).is_err() {
+                        return;
+                    }
+                }
                 platform::floating::stop(app);
                 if let Some(window) = app.get_webview_window(FLOATING_BAR_ID) {
                     let _ = window.hide();
@@ -6911,6 +6868,30 @@ mod tests {
         assert_eq!(fs::read_to_string(current_file(CONFIG_FILE)).unwrap(), "");
         assert_eq!(actual_active_profile(&load_db().unwrap()).as_deref(), Some(name.as_str()));
         clear_switch_recovery().unwrap();
+    }
+
+    #[test]
+    fn oauth_waits_for_isolated_credentials_and_ignores_late_callbacks() {
+        let directory = env::temp_dir().join(format!("csw-oauth-state-{}", Uuid::new_v4()));
+        let mut login = ManagedLoginRuntime {
+            run_id: Some("pending".into()),
+            credential_dir: Some(directory.clone()),
+            ..Default::default()
+        };
+        assert!(!login.status().ready);
+        assert!(!login.is_pending("old"));
+        login.completed = true;
+        login.web_session_finished = true;
+        assert!(login.is_pending("pending"));
+        assert!(!login.status().ready);
+        fs::create_dir(&directory).unwrap();
+        fs::write(directory.join(AUTH_FILE), workspace_auth("trial").to_string()).unwrap();
+        assert!(login.status().ready);
+        login.terminal = true;
+        assert!(!login.status().ready);
+        assert!(!login.is_pending("pending"));
+        cleanup_oauth_directory(directory.clone());
+        assert!(!directory.exists());
     }
 
     #[test]

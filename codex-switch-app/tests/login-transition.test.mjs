@@ -142,3 +142,29 @@ test("authenticated subscription probe stays ready when optional endpoints fail 
     assert.equal(JSON.parse(ctx.__cswSubscriptionProbe).sessionReady, true);
   }
 });
+
+test("web sign-in ignores unrelated workspace and token dates and accepts a renewed subscription", async () => {
+  const rust = readFileSync(new URL("../src-tauri/src/lib.rs", import.meta.url), "utf8");
+  const probe = rust.match(/fn web_subscription_probe_script[\s\S]*?r#"([\s\S]*?)"#/)[1];
+  const date = "2027-05-01T00:00:00Z";
+  for (const [body, expected] of [
+    [{ expires_at: date, token: { expires_at: date }, other: { active_until: date } }, ""],
+    [{ account_id: "other", active_until: date }, ""],
+    [{ account_id: "test", active_until: date }, date],
+    [{ active_until: "2027-06-01T00:00:00Z" }, "2027-06-01T00:00:00Z"]
+  ]) {
+    const calls = [];
+    const ctx = { fetch: async (url, options) => {
+      const session = url.endsWith("/api/auth/session");
+      if (!session) calls.push([url, options.headers["chatgpt-account-id"]]);
+      return { ok: true, json: async () => session ? signedIn : body };
+    } };
+    ctx.window = ctx;
+    vm.runInNewContext(probe, ctx);
+    await flush();
+    const result = JSON.parse(ctx.__cswSubscriptionProbe);
+    assert.equal(result.activeUntil || "", expected);
+    assert.equal(result.accountId, "test");
+    assert.deepEqual(calls, [["https://chatgpt.com/backend-api/subscriptions?account_id=test", "test"]]);
+  }
+});

@@ -74,6 +74,13 @@ fn subscription_date(value: &Value) -> Option<String> {
         .map(|date| date.to_rfc3339())
 }
 
+fn active_until(subscription: &Value, account_id: &str) -> Option<String> {
+    if subscription["account_id"].as_str().is_some_and(|id| id != account_id) {
+        return None;
+    }
+    subscription_date(&subscription["active_until"])
+}
+
 fn account_expiry(value: &Value, account_id: &str) -> Option<String> {
     value["accounts"].as_object()?.iter().find_map(|(key, entry)| {
         let id = entry["account"]["account_id"].as_str().unwrap_or(key);
@@ -91,7 +98,7 @@ pub(crate) fn subscription_expiry(access_token: &str, account_id: &str) -> Resul
         .query(&[("account_id", account_id)]).send() {
         if response.status().is_success() {
             if let Ok(value) = response.json::<Value>() {
-                if let Some(date) = subscription_date(&value["active_until"]) { return Ok(Some(date)); }
+                if let Some(date) = active_until(&value, account_id) { return Ok(Some(date)); }
             }
         }
     }
@@ -107,6 +114,20 @@ pub(crate) fn subscription_expiry(access_token: &str, account_id: &str) -> Resul
 #[cfg(test)]
 mod subscription_tests {
     use super::*;
+    #[test]
+    fn subscription_metadata_uses_only_the_requested_workspace_and_its_billing_date() {
+        let mut value = json!({
+            "account_id": "team", "active_until": "2027-02-01T00:00:00Z",
+            "expires_at": "2035-01-01T00:00:00Z", "exp": 1800000000
+        });
+        assert!(active_until(&value, "team").unwrap().starts_with("2027-02-01"));
+        assert_eq!(active_until(&value, "personal"), None);
+        value["active_until"] = Value::Null;
+        assert_eq!(active_until(&value, "team"), None);
+        value["active_until"] = json!("2027-03-01T00:00:00Z");
+        assert!(active_until(&value, "team").unwrap().starts_with("2027-03-01"));
+    }
+
     #[test]
     fn expiration_is_a_subscription_date_and_never_another_workspaces_date() {
         let value = json!({"accounts": {

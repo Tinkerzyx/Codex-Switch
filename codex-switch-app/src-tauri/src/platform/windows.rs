@@ -101,13 +101,45 @@ pub(super) fn open_url(url: &str) -> Result<(), String> {
     open_path(Path::new(url))
 }
 
+fn find_cli(
+    configured: Option<PathBuf>,
+    search: &[PathBuf],
+    store_cli: impl FnOnce() -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    if let Some(path) = configured.filter(|p| !p.as_os_str().is_empty()) {
+        return Some(path);
+    }
+    // Resolve before changing the working directory to the isolated CODEX_HOME.
+    for name in ["codex.cmd", "codex.exe"] {
+        if let Some(path) = search
+            .iter()
+            .filter(|dir| dir.is_absolute())
+            .map(|dir| dir.join(name))
+            .find(|path| path.is_file())
+        {
+            return Some(path);
+        }
+    }
+    store_cli().filter(|path| path.is_absolute() && path.is_file())
+}
+
+fn packaged_cli() -> Option<PathBuf> {
+    // Explorer-launched instances don't inherit the desktop app's resources PATH.
+    let root = run_powershell(
+        "Get-AppxPackage -Name OpenAI.Codex | Select-Object -First 1 -ExpandProperty InstallLocation",
+    ).ok()?;
+    Some(PathBuf::from(root).join(r"app\resources\codex.exe"))
+}
+
 pub(super) fn cli_command() -> Command {
-    let mut command =
-        if let Some(path) = env::var_os("CODEX_SWITCH_CODEX_CLI").filter(|v| !v.is_empty()) {
-            Command::new(path)
-        } else {
-            Command::new("codex.cmd")
-        };
+    let search = env::split_paths(&env::var_os("PATH").unwrap_or_default()).collect::<Vec<_>>();
+    let path = find_cli(
+        env::var_os("CODEX_SWITCH_CODEX_CLI").map(PathBuf::from),
+        &search,
+        packaged_cli,
+    )
+    .unwrap_or_else(|| PathBuf::from("codex.cmd"));
+    let mut command = Command::new(path);
     command.creation_flags(CREATE_NO_WINDOW);
     command
 }
@@ -125,4 +157,38 @@ pub(super) fn terminate_process(process_id: u32) {
 
 pub(super) fn system_proxy() -> Option<String> {
     run_powershell("$p=Get-ItemProperty 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings'; if ($p.ProxyEnable -eq 1) { [string]$p.ProxyServer }").ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_cli_supports_npm_native_and_store_installations() {
+        let root = env::temp_dir().join(format!("csw cli {}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let search = [root.clone()];
+        let native = root.join("codex.exe");
+        let shim = root.join("codex.cmd");
+        std::fs::write(&native, []).unwrap();
+        assert_eq!(
+            find_cli(None, &[], || Some(native.clone())),
+            Some(native.clone())
+        );
+        assert_eq!(
+            find_cli(None, &search, || unreachable!()),
+            Some(native.clone())
+        );
+        std::fs::write(&shim, []).unwrap();
+        assert_eq!(find_cli(None, &search, || unreachable!()), Some(shim));
+        assert_eq!(
+            find_cli(Some(native.clone()), &search, || unreachable!()),
+            Some(native)
+        );
+        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(
+            find_cli(None, &search, || Some(search[0].join("missing.exe"))),
+            None
+        );
+    }
 }

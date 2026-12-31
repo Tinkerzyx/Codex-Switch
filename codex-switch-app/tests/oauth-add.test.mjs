@@ -88,6 +88,25 @@ test('quota-only cards retain usage, monitoring and config controls while hiding
   assert.match(cards[0].innerHTML, /width:80%/);
   assert.match(cards[1].innerHTML, /profile-switch-button/);
   assert.match(cards[1].innerHTML, /role="button"/);
+  profiles[0].oauthTokenExpired = true;
+  ctx.renderProfiles();
+  assert.match(cards[2].innerHTML, /已过期，请重新导入/);
+  assert.doesNotMatch(cards[2].innerHTML, /width:(70|80)%/);
+});
+
+test('silent quota refresh exposes an expired JWT on the affected card only', async () => {
+  const profiles = [{ name: 'Imported', source: 'oauth_import' }, { name: 'Normal' }];
+  let renders = 0;
+  const ctx = vm.createContext({
+    profiles, usageRequests: new Map(), renderProfiles() { renders++; },
+    invokeBackend: async () => { throw new Error('Access token expired; import a new token.'); },
+    console: { warn() {} }
+  });
+  vm.runInContext(refresh, ctx);
+  for (const profile of profiles) await ctx.refreshOneProfileUsage(profile.name, { silent: true });
+  assert.equal(profiles[0].oauthTokenExpired, true);
+  assert.equal(profiles[1].oauthTokenExpired, undefined);
+  assert.equal(renders, 1);
 });
 
 test('browser OAuth completion selects the added card rather than the still-active account', async () => {
