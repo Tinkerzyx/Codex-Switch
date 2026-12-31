@@ -4,12 +4,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 const source = readFileSync(new URL('../src/app.js', import.meta.url), 'utf8');
-const columns = source.slice(source.indexOf('function getProfileColumnCount()'), source.indexOf('function applyProfileLayoutState()'));
+const columns = source.slice(source.indexOf('function getProfileCategory('), source.indexOf('function applyProfileLayoutState()'));
 const width = source.slice(source.indexOf('function getLayoutWindowWidth()'), source.indexOf('function syncAdminWorkspaceState('));
 
 test('multi-column layout changes at six cards and sizes the window for three columns', () => {
   const context = vm.createContext({
-    profiles: [], adminUnlocked: false, forceSingleColumn: false,
+    profiles: [], profileCategory: 'oauth', adminUnlocked: false, forceSingleColumn: false,
     sideOpen: false, sideMode: '', singleWindowWidth: 330, doubleWindowWidth: 680,
     tripleWindowWidth: 1006, adminWindowWidth: 1180
   });

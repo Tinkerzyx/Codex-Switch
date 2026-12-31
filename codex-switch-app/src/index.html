@@ -41,6 +41,16 @@
               <p id="profileHint">Choose an account snapshot to deploy.</p>
             </div>
             <div class="section-actions">
+              <div id="profileCategoryControl" class="profile-category-control" role="tablist" aria-label="Profile category" hidden>
+                <button type="button" data-profile-category="oauth" role="tab" aria-controls="profileList">
+                  <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false" data-lucide="user-key"><path d="M20 11v6"/><path d="M20 13h2"/><path d="M3 21v-2a4 4 0 0 1 4-4h6a4 4 0 0 1 2.072.578"/><circle cx="10" cy="7" r="4"/><circle cx="20" cy="19" r="2"/></svg>
+                  <span class="profile-category-label" hidden>OAuth</span>
+                </button>
+                <button type="button" data-profile-category="relay" role="tab" aria-controls="profileList">
+                  <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false" data-lucide="warehouse"><path d="M18 21V10a1 1 0 0 0-1-1H7a1 1 0 0 1-1 1v11"/><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V8a2 2 0 0 1 1.132-1.803l7.95-3.974a2 2 0 0 1 1.837 0l7.948 3.974A2 2 0 0 1 22 8z"/><path d="M6 13h12"/><path d="M6 17h12"/></svg>
+                  <span class="profile-category-label" hidden>Trans</span>
+                </button>
+              </div>
               <button class="image-action" id="refreshBtn" title="Refresh" aria-label="Refresh">
                 <img src="./assets/refresh.png" alt="" />
               </button>
@@ -103,10 +113,15 @@
           <h2 id="confirmTitle">Start New Profile</h2>
           <p id="confirmMessage">Current auth/config will be backed up, then ChatGPT/Codex will restart for login.</p>
           <div class="login-source-control" id="loginSourceControl" role="tablist" aria-label="授权来源" hidden>
-            <button type="button" data-login-source="internal" role="tab"></button>
-            <button type="button" data-login-source="browser" role="tab"></button>
+            <button type="button" data-login-source="oauth" role="tab"></button>
+            <button type="button" data-login-source="auth" role="tab"></button>
             <button type="button" data-login-source="relay" role="tab"></button>
           </div>
+          <div id="loginBrowserOptions" class="login-browser-options" role="radiogroup" aria-label="OAuth browser" hidden>
+            <label><input type="radio" name="loginBrowser" value="browser" id="loginDefaultBrowser" /><span id="loginDefaultBrowserLabel"></span></label>
+            <label><input type="radio" name="loginBrowser" value="internal" id="loginInternalBrowser" checked /><span id="loginInternalBrowserLabel"></span></label>
+          </div>
+          <textarea id="oauthAuthInput" class="relay-auth-input" aria-label="auth.json" placeholder="auth.json" spellcheck="false" autocomplete="off" autocapitalize="off" hidden></textarea>
           <textarea id="relayConfigInput" class="relay-auth-input" aria-label="config.toml" placeholder="config.toml" spellcheck="false" autocomplete="off" autocapitalize="off" hidden></textarea>
           <p id="newProfileError" class="new-profile-error" role="alert" hidden></p>
           <input class="confirm-input" id="confirmInput" type="text" autocomplete="off" hidden />

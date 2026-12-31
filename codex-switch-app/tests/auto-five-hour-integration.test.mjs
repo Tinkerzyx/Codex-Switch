@@ -37,3 +37,10 @@ test('shared runner prevents overlapping calls and preserves the manual active-a
     await assert.rejects(ctx.runFiveHourRequest('A','id',false),busy?/already running/:/no longer available/);
   }
 });
+
+test('quota-only credentials cannot launch a five-hour request manually or automatically', async()=>{
+  const ctx=vm.createContext({fiveHourRequestRunning:false,getProfileByName:()=>({name:'Team',source:'oauth_import',active:false}),
+    invokeBackend(){throw new Error('Must not launch Codex');}});
+  vm.runInContext(request,ctx);
+  for(const automatic of [false,true]) await assert.rejects(ctx.runFiveHourRequest('Team','id',automatic),/no longer available/);
+});

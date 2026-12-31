@@ -1,6 +1,6 @@
 [package]
 name = "codex-switch-app"
-version = "2.2.5"
+version = "2.3.6"
 description = "Lightweight Codex profile switcher"
 authors = ["Codex Switch"]
 edition = "2021"

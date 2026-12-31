@@ -55,6 +55,72 @@ pub(crate) fn usage(access_token: &str, account_id: Option<&str>) -> Result<Valu
     Ok(crate::core::usage::summarize(&response))
 }
 
+pub(crate) fn codex_pat_identity(access_token: &str) -> Result<Value, String> {
+    let response = client()?
+        .get("https://auth.openai.com/api/accounts/v1/user-auth-credential/whoami")
+        .bearer_auth(access_token)
+        .header("Accept", "application/json")
+        .header("originator", "codex-desktop")
+        .send()
+        .map_err(|_| "Token 身份查询失败，请检查网络或代理 / Token identity request failed.".to_string())?;
+    if !response.status().is_success() {
+        return Err(format!("Token 身份查询返回 HTTP {} / Token identity request failed.", response.status().as_u16()));
+    }
+    response.json().map_err(|_| "Token 身份接口返回无效 JSON / Invalid token identity response.".into())
+}
+
+fn subscription_date(value: &Value) -> Option<String> {
+    value.as_str().and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw).ok())
+        .map(|date| date.to_rfc3339())
+}
+
+fn account_expiry(value: &Value, account_id: &str) -> Option<String> {
+    value["accounts"].as_object()?.iter().find_map(|(key, entry)| {
+        let id = entry["account"]["account_id"].as_str().unwrap_or(key);
+        (id == account_id).then(|| subscription_date(&entry["entitlement"]["expires_at"])).flatten()
+    })
+}
+
+pub(crate) fn subscription_expiry(access_token: &str, account_id: &str) -> Result<Option<String>, String> {
+    let client = client()?;
+    let get = |url: &str| client.get(url).bearer_auth(access_token)
+        .header("Accept", "application/json").header("ChatGPT-Account-Id", account_id)
+        .header("originator", "codex-desktop").timeout(Duration::from_secs(12));
+    // This is a metadata query using the existing token, not an OAuth token refresh.
+    if let Ok(response) = get("https://chatgpt.com/backend-api/subscriptions")
+        .query(&[("account_id", account_id)]).send() {
+        if response.status().is_success() {
+            if let Ok(value) = response.json::<Value>() {
+                if let Some(date) = subscription_date(&value["active_until"]) { return Ok(Some(date)); }
+            }
+        }
+    }
+    let response = get("https://chatgpt.com/backend-api/accounts/check/v4-2023-04-27").send()
+        .map_err(|_| "Subscription date request failed.".to_string())?;
+    if !response.status().is_success() {
+        return Err(format!("Subscription date request returned HTTP {}.", response.status().as_u16()));
+    }
+    let value: Value = response.json().map_err(|_| "Invalid subscription metadata.".to_string())?;
+    Ok(account_expiry(&value, account_id))
+}
+
+#[cfg(test)]
+mod subscription_tests {
+    use super::*;
+    #[test]
+    fn expiration_is_a_subscription_date_and_never_another_workspaces_date() {
+        let value = json!({"accounts": {
+            "default":{"account":{"account_id":"personal"},"entitlement":{"expires_at":"2027-01-01T00:00:00Z"}},
+            "team":{"account":{"account_id":"team"},"entitlement":{"expires_at":"2027-02-01T00:00:00Z"}}
+        }});
+        assert!(account_expiry(&value,"team").unwrap().starts_with("2027-02-01"));
+        assert!(account_expiry(&value,"personal").unwrap().starts_with("2027-01-01"));
+        assert!(account_expiry(&value,"unknown").is_none());
+        assert!(subscription_date(&json!(1800000000)).is_none());
+        assert!(subscription_date(&json!("invalid")).is_none());
+    }
+}
+
 pub(crate) fn payment(
     fetch_cashier: bool,
     product: &crate::StorePaymentProduct,
