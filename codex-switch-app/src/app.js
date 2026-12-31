@@ -1289,6 +1289,9 @@ function showNewProfileDialog() {
     els.relayConfigInput.hidden = true;
     els.relayConfigInput.value = "";
     els.newProfileError.hidden = true;
+    els.oauthAuthInput.oninput = els.relayConfigInput.oninput = function () {
+      els.newProfileError.hidden = true;
+    };
     var buttons = els.loginSourceControl.querySelectorAll("[data-login-source]");
     function renderSource() {
       els.confirmMessage.textContent = t(source === "relay" ? "newProfileLoginMessage" : source === "auth" ? "newOAuthConfigMessage" : "newOAuthProfileMessage");
@@ -1337,6 +1340,7 @@ function showNewProfileDialog() {
       els.oauthAuthInput.hidden = true;
       els.oauthAuthInput.value = "";
       els.oauthAuthInput.oncontextmenu = null;
+      els.oauthAuthInput.oninput = els.relayConfigInput.oninput = null;
       els.loginBrowserOptions.hidden = true;
       els.newProfileError.hidden = true;
       els.newProfileError.textContent = "";

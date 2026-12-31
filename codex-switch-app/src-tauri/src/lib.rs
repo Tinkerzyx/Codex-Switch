@@ -288,10 +288,18 @@ struct TrayProfile {
     active: bool,
     #[serde(default)]
     source: Option<String>,
+    #[cfg(any(target_os = "macos", test))]
     #[serde(default)]
     balance: Option<String>,
+    #[cfg(any(target_os = "macos", test))]
     #[serde(default)]
     primary_left: Option<f64>,
+}
+
+impl TrayProfile {
+    fn can_switch(&self) -> bool {
+        self.source.as_deref() != Some("oauth_import")
+    }
 }
 
 #[derive(Serialize, Clone)]
@@ -1190,10 +1198,13 @@ fn session_from_auth_value(auth: &Value) -> SessionInfo {
         .and_then(|item| item.get("chatgpt_account_id"))
         .and_then(Value::as_str)
         .map(ToString::to_string);
-    let subscription_active_until = id_payload
-        .get("https://api.openai.com/auth")
-        .and_then(|item| item.get("chatgpt_subscription_active_until"))
-        .and_then(Value::as_str)
+    let account_id = jwt_account_id.or(token_account_id);
+    let id_claims = &id_payload["https://api.openai.com/auth"];
+    let subscription_active_until = id_claims["chatgpt_subscription_active_until"]
+        .as_str()
+        .filter(|date| parse_subscription_time(date).is_some())
+        .filter(|_| id_claims["chatgpt_account_id"].as_str()
+            .is_none_or(|id| Some(id) == account_id.as_deref()))
         .map(ToString::to_string);
     let imported = &auth["codex_switch"];
 
@@ -1203,7 +1214,7 @@ fn session_from_auth_value(auth: &Value) -> SessionInfo {
         email: value_string(&id_payload, "email").or_else(|| value_string(imported, "email"))
             .or_else(|| value_string(&access_payload, "email"))
             .or_else(|| value_string(&access_payload["https://api.openai.com/profile"], "email")),
-        account_id: jwt_account_id.or(token_account_id),
+        account_id,
         auth_mode: value_string(&auth, "auth_mode"),
         access_token: if access_token.is_empty() {
             None
@@ -2114,6 +2125,24 @@ fn sync_usage_auth(
     replace_json_file(profile, actual)
 }
 
+impl ProfileMeta {
+    fn billing_date_due(&self) -> bool {
+        self.subscription_checked_at.as_deref()
+            .and_then(parse_subscription_time)
+            .is_none_or(|checked| Utc::now() - checked >= ChronoDuration::minutes(5))
+    }
+
+    fn record_billing_date(&mut self, result: Result<Option<String>, String>) {
+        // Rate-limit unsuccessful lookups too. A monitored card refreshes every ten seconds.
+        self.subscription_checked_at = Some(Utc::now().to_rfc3339());
+        match result {
+            Ok(Some(date)) => self.subscription_active_until = Some(date),
+            Ok(None) => {}
+            Err(error) => append_diagnostic_log(&format!("Subscription date unavailable: {error}")),
+        }
+    }
+}
+
 fn usage_for_profile(app: &tauri::AppHandle, profile_name: &str) -> Result<ProfileUsage, String> {
     refresh_profile_subscription_if_due(app, profile_name);
     let stored_auth_path = profile_path(profile_name).join(AUTH_FILE);
@@ -2150,26 +2179,16 @@ fn usage_for_profile(app: &tauri::AppHandle, profile_name: &str) -> Result<Profi
 
     // Subscription metadata can be refreshed without a refresh_token. Keep the last
     // confirmed date on transient failure, and avoid extra calls on every monitor tick.
-    let date_due = meta.subscription_checked_at.as_deref()
-        .and_then(parse_subscription_time)
-        .is_none_or(|checked| Utc::now() - checked >= ChronoDuration::minutes(5));
-    if date_due {
+    if meta.billing_date_due() {
         if let Some(account_id) = session.account_id.as_deref() {
-            match services::http::subscription_expiry(&access_token, account_id) {
-                Ok(date) => {
-                    let mut latest = load_db()?;
-                    if read_auth_value(&stored_auth_path).as_ref() == Some(&stored) {
-                        if let Some(meta) = latest.profiles.get_mut(profile_name) {
-                            meta.subscription_checked_at = Some(Utc::now().to_rfc3339());
-                            if let Some(date) = date {
-                                expires_at = Some(date.clone());
-                                meta.subscription_active_until = Some(date);
-                            }
-                            save_db(&latest)?;
-                        }
-                    }
+            let date = services::http::subscription_expiry(&access_token, account_id);
+            let mut latest = load_db()?;
+            if read_auth_value(&stored_auth_path).as_ref() == Some(&stored) {
+                if let Some(meta) = latest.profiles.get_mut(profile_name) {
+                    meta.record_billing_date(date);
+                    expires_at = meta.subscription_active_until.clone().or(expires_at);
+                    save_db(&latest)?;
                 }
-                Err(error) => append_diagnostic_log(&format!("Subscription date unavailable profile={profile_name}: {error}")),
             }
         }
     }
@@ -3744,6 +3763,23 @@ fn cancel_managed_login(
     failed: bool,
     close_window: bool,
 ) -> Result<String, String> {
+    stop_isolated_login(managed_login, run_id, reason, failed, || {
+        if close_window {
+            if let Some(window) = app.get_webview_window(ACCOUNT_LOGIN_ID) {
+                let _ = window.close();
+            }
+        }
+        schedule_web_session_cleanup(app.clone());
+    })
+}
+
+fn stop_isolated_login(
+    managed_login: &Mutex<ManagedLoginRuntime>,
+    run_id: &str,
+    reason: &str,
+    failed: bool,
+    close_session: impl FnOnce(),
+) -> Result<String, String> {
     let (process_id, credential_dir) = {
         let mut login = managed_login
             .lock()
@@ -3761,17 +3797,13 @@ fn cancel_managed_login(
         login.terminal = true;
         login.failed = failed;
         login.message = reason.to_string();
-        (login.process_id.take(), login.credential_dir.clone())
+        (login.process_id.take(), login.credential_dir.take())
     };
 
     if let Some(process_id) = process_id {
         terminate_process_tree(process_id);
     }
-    if close_window {
-        if let Some(window) = app.get_webview_window(ACCOUNT_LOGIN_ID) {
-            let _ = window.close();
-        }
-    }
+    close_session();
 
     if let Some(directory) = credential_dir {
         cleanup_oauth_directory(directory);
@@ -3783,8 +3815,24 @@ fn cancel_managed_login(
             login.web_session_finished = true;
         }
     }
-    schedule_web_session_cleanup(app.clone());
     Ok(final_message)
+}
+
+fn wait_for_login_timeout(
+    managed_login: &Mutex<ManagedLoginRuntime>,
+    run_id: &str,
+    timeout: Duration,
+) -> bool {
+    let started = std::time::Instant::now();
+    // A successful callback alone does not guarantee that auth.json was written.
+    while managed_login.lock().ok().is_some_and(|login| login.is_pending(run_id)) {
+        let remaining = timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return true;
+        }
+        thread::sleep(remaining.min(Duration::from_secs(1)));
+    }
+    false
 }
 
 fn spawn_managed_codex_login(
@@ -4027,7 +4075,7 @@ fn build_tray_menu(
                 app,
                 format!("tray_switch_{index}"),
                 label,
-                profile.source.as_deref() != Some("oauth_import"),
+                profile.can_switch(),
                 None::<&str>,
             )?)?;
         }
@@ -4244,6 +4292,7 @@ fn refresh_tray_menu(app: &tauri::AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn tray_profile_title(profile: Option<&TrayProfile>) -> String {
     if let Some(profile) = profile {
         if profile.source.as_deref() == Some("relay") {
@@ -5623,14 +5672,9 @@ async fn login_new_account(
     let timeout_run = run_id.clone();
     let timeout_login = Arc::clone(&state.managed_login);
     thread::spawn(move || {
-        for _ in 0..1200 {
-            thread::sleep(Duration::from_secs(1));
-            // A successful callback alone does not guarantee that auth.json was written.
-            if !timeout_login.lock().ok().is_some_and(|login| login.is_pending(&timeout_run)) {
-                return;
-            }
+        if wait_for_login_timeout(&timeout_login, &timeout_run, Duration::from_secs(20 * 60)) {
+            let _ = cancel_managed_login(&timeout_app, &timeout_login, &timeout_run, "OAuth authorization timed out after 20 minutes.", true, true);
         }
-        let _ = cancel_managed_login(&timeout_app, &timeout_login, &timeout_run, "OAuth authorization timed out after 20 minutes.", true, true);
     });
     Ok(CommandResult::ok("OAuth authorization started in an isolated directory. The current account remains unchanged."))
 }
@@ -5718,14 +5762,8 @@ async fn start_five_hour_window(
             .lock()
             .map_err(|_| "Usage refresh lock is unavailable.".to_string())?;
         trace.log("refresh_lock_acquired", serde_json::json!({"waitMs": started.elapsed().as_millis()}));
-        #[cfg(windows)]
-        {
-            let mut path_command = Command::new("where.exe");
-            path_command.arg("codex.cmd").creation_flags(CREATE_NO_WINDOW);
-            if let Ok(output) = path_command.output() {
-                trace.log("cli_path", serde_json::json!({"paths": sanitize_five_hour_text(&String::from_utf8_lossy(&output.stdout)), "exitCode": output.status.code()}));
-            }
-        }
+        // Block quota-only profiles before invoking even a diagnostic CLI command.
+        require_switchable_profile(&load_db()?, &profile_name)?;
         let mut version_command = platform::cli_command();
         version_command.arg("--version").stdin(Stdio::null());
         #[cfg(windows)]
@@ -6591,6 +6629,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn tray_disables_only_quota_imports() {
+        for source in [Some("oauth_import"), Some("relay"), None] {
+            let profile: TrayProfile = serde_json::from_value(serde_json::json!({
+                "name": "test", "active": false, "source": source
+            })).unwrap();
+            assert_eq!(profile.can_switch(), source != Some("oauth_import"));
+        }
+    }
+
+    #[test]
     fn tray_title_uses_relay_balance_or_official_quota() {
         for (source, balance, expected) in [
             ("relay", Some("30.0000"), "$30.0"),
@@ -6843,6 +6891,17 @@ mod tests {
         let raw = workspace_auth("imported").to_string();
         let mut db = load_db().unwrap();
         let imported = install_oauth_profile(&profiles_dir(), &mut db, &raw, save_db).unwrap();
+        let mut meta = db.profiles[&imported].clone();
+        assert!(meta.billing_date_due());
+        meta.record_billing_date(Ok(None));
+        assert!(meta.subscription_active_until.is_none());
+        meta.record_billing_date(Ok(Some("2027-02-01T00:00:00Z".into())));
+        meta.record_billing_date(Ok(Some("2027-03-01T00:00:00Z".into())));
+        meta.record_billing_date(Err("Test service unavailable".into()));
+        assert_eq!(meta.subscription_active_until.as_deref(), Some("2027-03-01T00:00:00Z"));
+        assert!(!meta.billing_date_due());
+        meta.subscription_checked_at = Some((Utc::now() - ChronoDuration::minutes(6)).to_rfc3339());
+        assert!(meta.billing_date_due());
         assert!(target_files(&db, &imported).err().unwrap().contains("quota queries only"));
         assert!(save_profile_snapshot(&imported, &before).is_err());
         assert_eq!(actual_active_profile(&db).as_deref(), Some("Original"));
@@ -6851,6 +6910,12 @@ mod tests {
         let alias = install_oauth_profile(&profiles_dir(), &mut db, &current_raw, save_db).unwrap();
         assert_eq!(actual_active_profile(&db).as_deref(), Some("Original"));
         assert!(!view_for_profile(&db.profiles[&alias], actual_active_profile(&db).as_ref()).active);
+        delete_profile_files(&alias).unwrap();
+        db = load_db().unwrap();
+        assert!(!db.profiles.contains_key(&alias));
+        assert!(!profile_path(&alias).exists());
+        assert!(ProfileFiles::read(&codex_dir()).unwrap() == before);
+        assert_eq!(actual_active_profile(&db).as_deref(), Some("Original"));
         let files = ProfileFiles { auth: Some(raw.as_bytes().to_vec()), config: Some(Vec::new()) };
         let name = install_oauth_profile_files(&profiles_dir(), &mut db, &files, false, None, save_db).unwrap();
         assert!(ProfileFiles::read(&codex_dir()).unwrap() == before);
@@ -6868,6 +6933,54 @@ mod tests {
         assert_eq!(fs::read_to_string(current_file(CONFIG_FILE)).unwrap(), "");
         assert_eq!(actual_active_profile(&load_db().unwrap()).as_deref(), Some(name.as_str()));
         clear_switch_recovery().unwrap();
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn windows_oauth_cancel_and_timeout_stop_only_the_isolated_child() {
+        for default_browser in [false, true] {
+            for timeout in [false, true] {
+                let directory = env::temp_dir().join(format!("csw-login-{}", Uuid::new_v4()));
+                fs::create_dir(&directory).unwrap();
+                fs::write(directory.join(AUTH_FILE), "incomplete").unwrap();
+                let mut child = Command::new("powershell.exe")
+                    .args(["-NoProfile", "-Command", "Start-Sleep -Seconds 30"])
+                    .env("CODEX_HOME", &directory)
+                    .current_dir(&directory)
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .spawn().unwrap();
+                let state = Mutex::new(ManagedLoginRuntime {
+                    default_browser,
+                    run_id: Some("trial".into()),
+                    process_id: Some(child.id()),
+                    credential_dir: Some(directory.clone()),
+                    ..Default::default()
+                });
+                assert!(!wait_for_login_timeout(&state, "old", Duration::ZERO));
+                if timeout {
+                    assert!(wait_for_login_timeout(&state, "trial", Duration::from_millis(20)));
+                }
+                let mut closed = false;
+                stop_isolated_login(&state, "trial", "stopped", timeout, || closed = true).unwrap();
+                assert!(closed);
+                assert!(!wait_for_login_timeout(&state, "trial", Duration::ZERO));
+                let status = state.lock().unwrap().status();
+                assert!(status.terminal && !status.ready);
+                assert_eq!(status.failed, timeout);
+                stop_isolated_login(&state, "trial", "again", false, || panic!("closed twice")).unwrap();
+                // taskkill can return just before the process handle signals termination.
+                for _ in 0..40 {
+                    if child.try_wait().unwrap().is_some() && !directory.exists() { break; }
+                    thread::sleep(Duration::from_millis(50));
+                }
+                if child.try_wait().unwrap().is_none() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("isolated login process still running after cancellation");
+                }
+                assert!(!directory.exists());
+            }
+        }
     }
 
     #[test]

@@ -36,7 +36,8 @@ test('relay opens immediately, requires config content and clears drafts on clos
  p.els.confirmOkBtn.onclick();
  assert.equal(p.els.newProfileError.hidden,false);assert.equal(resolved,false);
  const raw='# config.toml\nmodel_provider = "relay"\n';
- p.els.relayConfigInput.value=raw;p.els.confirmOkBtn.onclick();
+ p.els.relayConfigInput.value=raw;p.els.relayConfigInput.oninput();
+ assert.equal(p.els.newProfileError.hidden,true);p.els.confirmOkBtn.onclick();
  assert.equal((await result).configText,raw);
  assert.equal(p.els.relayConfigInput.value,'');assert.equal(p.els.loginSourceControl.hidden,true);
  const again=p.open();assert.equal(p.els.relayConfigInput.hidden,true);
@@ -55,6 +56,8 @@ test('OAuth config validates JSON, keeps drafts between tabs and opens a native 
  }
  const raw='{"tokens":{"access_token":"e30.e30.fixture","account_id":"test"}}';
  p.els.oauthAuthInput.value=raw;
+ p.els.oauthAuthInput.oninput();
+ assert.equal(p.els.newProfileError.hidden,true);
  p.choose('relay');assert.equal(p.els.oauthAuthInput.hidden,true);
  p.choose('auth');assert.equal(p.els.oauthAuthInput.value,raw);
  let prevented=false,stopped=false;
@@ -64,6 +67,7 @@ test('OAuth config validates JSON, keeps drafts between tabs and opens a native 
  p.els.confirmOkBtn.onclick();
  assert.deepEqual(JSON.parse(JSON.stringify(await result)),{confirmed:true,source:'auth',authText:raw});
  assert.equal(p.els.oauthAuthInput.value,'');assert.equal(p.els.oauthAuthInput.oncontextmenu,null);
+ assert.equal(p.els.oauthAuthInput.oninput,null);assert.equal(p.els.relayConfigInput.oninput,null);
 });
 test('new profile routes browser and internal login correctly, relay uses import and releases operation guard on errors',async()=>{
  const fn=source.slice(source.indexOf('function loginNewAccount()'),source.indexOf('function escapeHtml('));
