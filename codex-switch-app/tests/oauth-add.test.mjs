@@ -6,6 +6,9 @@ import assert from 'node:assert/strict';
 const source = readFileSync(new URL('../src/app.js', import.meta.url), 'utf8');
 const action = source.slice(source.indexOf('function runBackendAction('), source.indexOf('function loadProfiles('));
 const refresh = source.slice(source.indexOf('function requestProfileUsage('), source.indexOf('function pulseProfileMonitor('));
+const cache = source.slice(source.indexOf('function loadUsageCache('), source.indexOf('function applySavedProfileOrder('));
+const snapshot = source.slice(source.indexOf('function applySnapshot('), source.indexOf('function runBackendAction('));
+const applyUsage = source.slice(source.indexOf('function applyProfileUsage('), source.indexOf('function showFiveHourProgress('));
 const add = source.slice(source.indexOf('function loginNewAccount('), source.indexOf('function escapeHtml('));
 const watch = source.slice(source.indexOf('function startLoginWatch('), source.indexOf('function loginNewAccount('));
 const flush = () => new Promise(resolve => setImmediate(resolve));
@@ -94,19 +97,86 @@ test('quota-only cards retain usage, monitoring and config controls while hiding
   assert.doesNotMatch(cards[2].innerHTML, /width:(70|80)%/);
 });
 
+function usageContext(profiles, storage = new Map()) {
+  const ctx = vm.createContext({
+    profiles, usageRequests: new Map(), monitorBaselines: new Map(), autoFiveHourScheduler: null,
+    selectedName: '', sideMode: '', isMockMode: false, usageCacheStorageKey: 'usage', profileSnapshotStorageKey: 'snapshot',
+    window: { localStorage: { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value) } },
+    isProfileMonitored: () => true, applySavedProfileOrder() {}, setStatus() {}, syncFloatingBar() {},
+    renderProfiles() {}, updateNativeTray() {}, console: { warn() {} },
+    invokeBackend: async () => { throw new Error('Access token expired; import a new token.'); }
+  });
+  vm.runInContext(cache + snapshot + applyUsage + refresh, ctx);
+  ctx.loadUsageCache();
+  return ctx;
+}
+
 test('silent quota refresh exposes an expired JWT on the affected card only', async () => {
   const profiles = [{ name: 'Imported', source: 'oauth_import' }, { name: 'Normal' }];
   let renders = 0;
-  const ctx = vm.createContext({
-    profiles, usageRequests: new Map(), renderProfiles() { renders++; },
-    invokeBackend: async () => { throw new Error('Access token expired; import a new token.'); },
-    console: { warn() {} }
-  });
-  vm.runInContext(refresh, ctx);
+  const ctx = usageContext(profiles);
+  ctx.renderProfiles = () => { renders++; };
   for (const profile of profiles) await ctx.refreshOneProfileUsage(profile.name, { silent: true });
   assert.equal(profiles[0].oauthTokenExpired, true);
   assert.equal(profiles[1].oauthTokenExpired, undefined);
   assert.equal(renders, 1);
+});
+
+test('adding another card and reloading snapshots cannot restore an expired import’s cached quota', async () => {
+  const storage = new Map();
+  const imported = () => ({ name: 'Imported', source: 'oauth_import', authText: 'never-cache-this' });
+  const ctx = usageContext([imported()], storage);
+  ctx.applyProfileUsage({ profileName: 'Imported', primaryLeft: 63, secondaryLeft: 94,
+    reset: '10:00 | 12:00', plan: 'plus', expiresAt: '2027-01-01' });
+  await ctx.refreshOneProfileUsage('Imported', { silent: true });
+  ctx.applySnapshot({ addedProfile: 'Added', profiles: [imported(), { name: 'Added', source: 'oauth_import' }] });
+  function assertExpired(card) {
+    assert.equal(card.oauthTokenExpired, true);
+    assert.equal(card.primaryLeft, null);
+    assert.equal(card.secondaryLeft, null);
+    assert.equal(card.reset, '-');
+    assert.equal(card.expiresAt, '2027-01-01');
+  }
+  assertExpired(ctx.profiles[0]);
+  assert.equal(ctx.profiles[1].oauthTokenExpired, undefined);
+  assert.equal(ctx.monitorBaselines.has('Imported'), false);
+  assert.deepEqual(JSON.parse(storage.get('usage')).Imported, {
+    oauthTokenExpired: true, plan: 'plus', expiresAt: '2027-01-01'
+  });
+  assert.doesNotMatch(storage.get('snapshot'), /never-cache-this/);
+
+  const restarted = usageContext([], storage);
+  assert.equal(restarted.loadProfileSnapshot(), true);
+  assertExpired(restarted.profiles[0]);
+  restarted.applySnapshot({ profiles: [imported()] });
+  assertExpired(restarted.profiles[0]);
+});
+
+test('a cached import warning does not apply to other profile types with the same name', async () => {
+  const ctx = usageContext([{ name: 'Same', source: 'oauth_import', plan: 'plus' }]);
+  await ctx.refreshOneProfileUsage('Same', { silent: true });
+  for (const source of [null, 'relay']) {
+    ctx.applySnapshot({ profiles: [{ name: 'Same', source, plan: 'other' }] });
+    assert.equal(ctx.profiles[0].oauthTokenExpired, undefined);
+    assert.equal(ctx.profiles[0].plan, 'other');
+  }
+});
+
+test('a transient failure keeps the expiry warning until a successful reading replaces it', async () => {
+  const imported = () => ({ name: 'Imported', source: 'oauth_import' });
+  const ctx = usageContext([imported()]);
+  await ctx.refreshOneProfileUsage('Imported', { silent: true });
+  ctx.invokeBackend = async () => { throw new Error('timeout'); };
+  await ctx.refreshOneProfileUsage('Imported', { silent: true });
+  ctx.applySnapshot({ profiles: [imported()] });
+  assert.equal(ctx.profiles[0].oauthTokenExpired, true);
+  ctx.invokeBackend = async () => ({ profileName: 'Imported', primaryLeft: 0, secondaryLeft: 81 });
+  await ctx.refreshOneProfileUsage('Imported', { silent: true });
+  assert.equal(ctx.profiles[0].oauthTokenExpired, undefined);
+  ctx.applySnapshot({ profiles: [imported()] });
+  assert.equal(ctx.profiles[0].oauthTokenExpired, undefined);
+  assert.equal(ctx.profiles[0].primaryLeft, 0);
+  assert.equal(ctx.profiles[0].secondaryLeft, 81);
 });
 
 test('browser OAuth completion selects the added card rather than the still-active account', async () => {

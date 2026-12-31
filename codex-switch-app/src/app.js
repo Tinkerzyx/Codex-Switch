@@ -2496,20 +2496,7 @@ function applySnapshot(snapshot, statusText) {
   var active = profiles.find(function (profile) { return profile.active; });
   if (active && (!previousActive || previousActive.name !== active.name)) profileCategory = getProfileCategory(active);
   applySavedProfileOrder();
-  for (var p = 0; p < profiles.length; p += 1) {
-    var cachedUsage = usageCache[profiles[p].name];
-    if (profiles[p].source === "relay") {
-      profiles[p].primaryLeft = null;
-      profiles[p].secondaryLeft = null;
-      continue;
-    }
-    if (!cachedUsage || cachedUsage.relay) continue;
-    profiles[p].plan = cachedUsage.plan || profiles[p].plan;
-    profiles[p].primaryLeft = typeof cachedUsage.primaryLeft === "number" ? cachedUsage.primaryLeft : profiles[p].primaryLeft;
-    profiles[p].secondaryLeft = typeof cachedUsage.secondaryLeft === "number" ? cachedUsage.secondaryLeft : profiles[p].secondaryLeft;
-    profiles[p].expiresAt = profiles[p].expiresAt || cachedUsage.expiresAt || "";
-    profiles[p].reset = cachedUsage.reset || profiles[p].reset;
-  }
+  profiles.forEach(applyCachedUsage);
   var hasSelected = false;
   for (var i = 0; i < profiles.length; i += 1) {
     if (profiles[i].name === selectedName) hasSelected = true;
@@ -2530,6 +2517,30 @@ function applySnapshot(snapshot, statusText) {
   syncFloatingBar();
   if (sideMode === "config" && sideOpen) renderConfig();
   if (statusText) setStatus(statusText);
+}
+
+function applyCachedUsage(profile) {
+  if (profile.source === "relay") {
+    profile.primaryLeft = null;
+    profile.secondaryLeft = null;
+    return;
+  }
+  var cached = usageCache[profile.name];
+  if (!cached || cached.relay) return;
+  if (cached.oauthTokenExpired && profile.source !== "oauth_import") return;
+  profile.plan = cached.plan || profile.plan;
+  profile.expiresAt = profile.expiresAt || cached.expiresAt || "";
+  if (cached.oauthTokenExpired) {
+    // An older card snapshot may still contain the last successful reading.
+    profile.oauthTokenExpired = true;
+    profile.primaryLeft = null;
+    profile.secondaryLeft = null;
+    profile.reset = "-";
+    return;
+  }
+  if (typeof cached.primaryLeft === "number") profile.primaryLeft = cached.primaryLeft;
+  if (typeof cached.secondaryLeft === "number") profile.secondaryLeft = cached.secondaryLeft;
+  profile.reset = cached.reset || profile.reset;
 }
 
 function runBackendAction(commandName, args, busyText, doneText) {
@@ -2630,17 +2641,16 @@ function applyProfileUsage(usage, options) {
   if (sideMode === "config" && sideOpen) renderConfig();
 }
 
-function clearProfileUsage(profileName) {
-  if (!profileName) return;
-  delete usageCache[profileName];
+function markImportedTokenExpired(profile) {
+  // Replace the reading so a later snapshot cannot resurrect stale quota or activity.
+  usageCache[profile.name] = {
+    oauthTokenExpired: true,
+    plan: profile.plan,
+    expiresAt: profile.expiresAt
+  };
+  monitorBaselines.delete(profile.name);
+  applyCachedUsage(profile);
   saveUsageCache();
-  for (var i = 0; i < profiles.length; i += 1) {
-    if (profiles[i].name !== profileName) continue;
-    profiles[i].primaryLeft = null;
-    profiles[i].secondaryLeft = null;
-    profiles[i].reset = "-";
-    break;
-  }
   updateNativeTray();
   renderProfiles();
   saveProfileSnapshot();
@@ -2809,9 +2819,9 @@ function requestProfileUsage(profileName) {
       if (profile && profile.source === "relay") {
         profile.relayError = String(error);
         renderProfiles();
-      } else if (profile && profile.source === "oauth_import" && /access token (?:已过期|expired)/i.test(String(error))) {
-        profile.oauthTokenExpired = true;
-        renderProfiles();
+      } else if (profile && profile.source === "oauth_import" && !profile.oauthTokenExpired &&
+          /access token (?:已过期|expired)/i.test(String(error))) {
+        markImportedTokenExpired(profile);
       }
       throw error;
     })
