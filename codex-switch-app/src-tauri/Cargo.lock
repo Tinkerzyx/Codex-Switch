@@ -528,7 +528,7 @@ dependencies = [
 
 [[package]]
 name = "codex-switch-app"
-version = "2.2.5"
+version = "2.3.9"
 dependencies = [
  "base64 0.22.1",
  "block2",

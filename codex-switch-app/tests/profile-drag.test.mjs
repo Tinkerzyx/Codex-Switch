@@ -26,10 +26,11 @@ test('drag destinations follow row-major slots in one, two and three columns', (
 
 test('dragging is available in every layout and blocked during conflicting actions', () => {
   const context = vm.createContext({
-    profiles: [{}, {}], sideOpen: false, profileSwitchRunning: false, loginWatchTimer: null,
+    profiles: [{}, {}], profileCategory: 'oauth', sideOpen: false, profileSwitchRunning: false, loginWatchTimer: null,
     profileNameEdit: null, deletingProfileName: '', confirmDialogOpen: false
   });
-  vm.runInContext(source.slice(source.indexOf('function canDragReorderProfiles('), source.indexOf('function beginProfileCardPointer(')), context);
+  vm.runInContext(source.slice(source.indexOf('function getProfileCategory('), source.indexOf('function applyProfileLayoutState()')) +
+    source.slice(source.indexOf('function canDragReorderProfiles('), source.indexOf('function beginProfileCardPointer(')), context);
   for (const layoutMode of ['single', 'double']) {
     context.layoutMode = layoutMode;
     assert.equal(context.canDragReorderProfiles(), true);

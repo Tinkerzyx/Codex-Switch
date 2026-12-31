@@ -12,10 +12,11 @@ Codex Switch 会为不同账号保存独立的 `.codex/auth.json` 和 `.codex/co
 
 - 将当前 Codex 登录文件保存为一个 profile
 - 通过恢复本地 `auth.json` 和 `config.toml` 切换到选中的 profile
-- 新建 profile 登录流程：清理当前本地登录文件，打开 ChatGPT/Codex，等待登录文件稳定后自动保存新 profile
+- 浏览器 OAuth 授权只添加档案，之后可按需启用；OAuth配置支持 auth.json、含 access token 的 JSON 或直接粘贴 Token，形成可刷新、可监控的额度查询卡片，不提供账户切换或五小时窗口触发
 - 删除 profile 时移动到本地 trash，而不是直接永久删除
 - 查看原始 `auth.json` 和 `config.toml` 内容
 - 刷新已保存 profile 的 usage 信息
+- 同时存在普通和中转站档案时，可在刷新按钮左侧切换分类；单栏显示 Lucide user-key/warehouse 图标，多栏在图标后显示 OAuth/中转站。当前分类达到 4 张卡片时，可手动开启多栏：4–6 张双栏、7 张起三栏、超过 9 张纵向滚动。切换分类保留当前单栏状态；多栏切到不足 4 张的分类会降为单栏，之后需手动重新开启多栏。分类内拖动排序会保留另一分类的顺序。
 - 通过 Windows StartApps / AppsFolder 自动发现并启动 ChatGPT/Codex
 - 切换前硬关闭 ChatGPT/Codex 进程组
 - 支持托盘图标、profile 切换、显示/隐藏窗口

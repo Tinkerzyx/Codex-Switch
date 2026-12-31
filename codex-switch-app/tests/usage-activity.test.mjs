@@ -5,7 +5,7 @@ import vm from 'node:vm';
 
 const source = readFileSync(new URL('../src/app.js', import.meta.url), 'utf8');
 const state = source.slice(source.indexOf('function usageActivityState('), source.indexOf('function updateUsageActivityDots('));
-const apply = source.slice(source.indexOf('function applyProfileUsage('), source.indexOf('function clearProfileUsage('));
+const apply = source.slice(source.indexOf('function applyProfileUsage('), source.indexOf('function markImportedTokenExpired('));
 
 test('quota activity records real decreases, survives unchanged/missing samples, and ages at exact boundaries', () => {
   let now = 1000000;

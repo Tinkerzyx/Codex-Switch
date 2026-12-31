@@ -1,6 +1,16 @@
-# 当前新建档案入口 2.1.0
+# 当前新建档案入口
 
-新建档案已采用内部登录、默认浏览器、中转站三项 Segment Control，默认内部登录。中转站使用 config.toml，切换时隔离官方 auth.json。完整当前行为与验收项目见 [2.1.0 交接说明](WINDOWS-HANDOFF-2.1.0.md)。下文保留旧版复选框方案的历史验证，不再作为当前界面要求。
+新建档案采用「OAuth授权」「OAuth配置」「中转站」三项 Segment Control，默认 OAuth授权。授权下方可互斥勾选默认浏览器或内部浏览器，默认内部浏览器。
+
+OAuth 添加与启用分开。OAuth授权在私有临时目录启动 Codex app-server，使用独立的 auth.json/config.toml 获取授权；默认浏览器直接打开 OAuth 链接，内部浏览器保留隔离网页会话及订阅探测。成功后仅新增卡片；取消或超时只停止授权子进程、清理临时目录。全程不关闭或重启当前 Codex，不替换当前账户文件。
+
+OAuth配置提供可编辑的 auth.json 文本框，支持键盘粘贴及右键「粘贴」原生菜单。可粘贴完整 auth.json、包含 access_token/accessToken 的 JSON，或直接粘贴 JWT / at- 类型 Token。JWT 从已有声明识别账户、工作区和邮箱；at- 类型通过 OpenAI whoami 接口验证并补齐身份。规范化后的凭据保存在独立档案的 auth.json，config.toml 为空，不生成缺失的 refresh_token 或 id_token。
+
+OAuth配置导入的档案标记为 oauth_import，仅用于额度查询：卡片不显示切换按钮或额外的额度胶囊标签，托盘切换项禁用，后端同时拒绝激活、当前账户写回和五小时窗口触发。usage 始终使用档案自身的 Token，不借用当前 Codex 登录或尝试 OAuth 续期；查询失败保留卡片供重试，JWT 到期后提示重新导入，PAT 有效性由上游接口判定。浏览器 OAuth 授权添加的普通档案仍可按需启用。
+
+套餐到期时间独立于 Token 续期：额度查询成功后，使用现有 access token 查询 subscriptions 的 active_until，缺失时仅匹配当前账户／工作区的 accounts/check 权益到期时间。日期保存到档案并显示在套餐旁，每五分钟可重新查询；续订后的日期也能更新，无须 refresh_token。查询失败保留上次日期，上游未提供日期的额度卡显示 Exp. —，不使用 Token 的 exp 代替。
+
+中转站仍只粘贴 config.toml，切换时隔离官方 auth.json。下文保留旧版浏览器授权方案的历史验证，不再作为当前界面要求。
 
 ## 历史默认浏览器授权方案
 

@@ -14,6 +14,7 @@ test('rapid switch requests cannot overlap, and errors release the switch guard'
       profileSwitchRunning: false,
       loginWatchTimer: null,
       fiveHourConfirmedProfiles: new Set(),
+      getProfileByName: name => ({ name }),
       scheduleSelectionClear() {}, renderProfiles() {}, showToast() {}, setStatus() {},
       runBackendAction(command, args) {
         calls.push({ command, args });
@@ -35,6 +36,21 @@ test('rapid switch requests cannot overlap, and errors release the switch guard'
     finish(failure ? new Error('failed') : {});
     await new Promise(resolve => setImmediate(resolve));
   }
+});
+
+test('quota-only cards block both card and tray switching before confirmation or backend work', () => {
+  const calls = [];
+  const ctx = vm.createContext({ profileSwitchRunning: false, loginWatchTimer: null, currentLanguage: 'zh-cn',
+    getProfileByName: () => ({ name: 'Team', source: 'oauth_import' }),
+    setStatus: message => calls.push(message),
+    showConfirmDialog() { throw new Error('Must not show activation confirmation'); },
+    runBackendAction() { throw new Error('Must not activate'); }
+  });
+  vm.runInContext(switchFunction, ctx);
+  ctx.switchProfile('Team', false);
+  ctx.switchProfile('Team', true);
+  assert.equal(calls.length, 2);
+  assert.ok(calls.every(message => message.includes('不能切换')));
 });
 
 test('an active new-account login blocks switching an existing profile', () => {

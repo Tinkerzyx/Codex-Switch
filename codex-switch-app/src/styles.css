@@ -363,6 +363,74 @@ small {
   gap: 8px;
 }
 
+.profile-category-control:not([hidden]) {
+  display: inline-grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  flex: 0 0 auto;
+  align-self: center;
+  gap: 2px;
+  padding: 3px;
+  border: 1px solid var(--line);
+  border-radius: var(--inner-radius);
+  background: #eef3f8;
+}
+
+.profile-category-control button {
+  min-width: 28px;
+  min-height: 28px;
+  padding: 0 8px;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+  font-size: 12px;
+  color: var(--muted);
+  gap: 5px;
+}
+
+.profile-category-control svg {
+  flex: 0 0 16px;
+}
+
+.profile-category-control button.active {
+  background: var(--panel);
+  color: var(--text);
+  box-shadow: var(--control-shadow);
+}
+
+.single-mode.has-profile-categories .section-heading h2 {
+  margin-left: 0;
+  white-space: nowrap;
+}
+
+.has-profile-categories .section-heading > div:first-child {
+  min-width: 0;
+}
+
+.has-profile-categories .section-actions {
+  flex: 0 0 auto;
+}
+
+.has-profile-categories .section-actions > .image-action {
+  flex: 0 0 36px;
+}
+
+.single-mode.has-profile-categories .section-actions {
+  gap: 5px;
+}
+
+.single-mode.has-profile-categories .profile-category-control button {
+  width: 28px;
+  height: 28px;
+  min-width: 28px;
+  padding: 0;
+}
+
+.single-mode .profile-category-control svg {
+  width: 17.6px;
+  height: 17.6px;
+  flex-basis: 17.6px;
+}
+
 .image-action {
   width: 36px;
   min-height: 36px;
@@ -476,9 +544,6 @@ small {
 
 .force-single-column .profile-list {
   grid-template-columns: minmax(0, 1fr);
-  padding-right: 16px;
-  padding-left: 16px;
-  scrollbar-gutter: stable;
 }
 
 .empty-profile-card {
@@ -2036,6 +2101,48 @@ small {
   background: var(--panel);
   color: var(--text);
   box-shadow: var(--control-shadow);
+}
+
+.login-browser-options:not([hidden]) {
+  display: flex;
+  justify-content: center;
+  gap: 16px;
+  font-size: 12px;
+}
+
+.login-browser-options label {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+}
+
+.login-browser-options input {
+  appearance: none;
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  background: white;
+}
+
+.login-browser-options input:checked {
+  border-color: var(--accent);
+  background: var(--accent);
+}
+
+.login-browser-options input:checked::after {
+  display: block;
+  content: "✓";
+  color: white;
+  text-align: center;
+  line-height: 13px;
+}
+
+.login-browser-options input:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 
 .relay-auth-input:not([hidden]) {

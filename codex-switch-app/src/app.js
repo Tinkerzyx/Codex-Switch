@@ -10,6 +10,7 @@ var sideMode = "";
 var sideOpen = false;
 var configViewMode = "auth";
 var layoutMode = "single";
+var profileCategory = "oauth";
 var loginWatchTimer = null;
 var loginWatchRunId = 0;
 var loginStableSignature = "";
@@ -241,10 +242,14 @@ var i18n = {
     inventoryEmpty: "No cloud profiles",
     cloudNotConfigured: "CloudBase is not configured",
     newProfileLoginTitle: "New Profile Login",
-    loginSourceInternal: "Internal login",
+    loginSourceOAuth: "OAuth login",
+    loginSourceAuth: "OAuth config",
+    loginSourceInternal: "Internal browser",
     loginSourceBrowser: "Default browser",
     loginSourceRelay: "Relay",
     newProfileLoginMessage: "Please choose an authorization source for the new profile.",
+    newOAuthProfileMessage: "Add an OAuth profile without switching your current account. Activate it later from its card.",
+    newOAuthConfigMessage: "Paste auth.json or an access token to add a quota-only card. This card cannot activate a Codex account.",
     loginWaiting: "Waiting for ChatGPT sign-in. You can cancel at any time."
   },
   "zh-cn": {
@@ -366,10 +371,14 @@ var i18n = {
     inventoryEmpty: "暂无云端档案",
     cloudNotConfigured: "CloudBase 尚未配置",
     newProfileLoginTitle: "新建配置档案",
-    loginSourceInternal: "内部登录",
+    loginSourceOAuth: "OAuth授权",
+    loginSourceAuth: "OAuth配置",
+    loginSourceInternal: "内部浏览器",
     loginSourceBrowser: "默认浏览器",
     loginSourceRelay: "中转站",
     newProfileLoginMessage: "请选择新建配置档案的授权来源",
+    newOAuthProfileMessage: "添加 OAuth 档案不会切换当前账户，之后可从卡片按需启用。",
+    newOAuthConfigMessage: "粘贴 auth.json 或 access token，添加仅查询额度的卡片。这类卡片不提供账户切换。",
     loginWaiting: "正在等待 ChatGPT 登录，可随时放弃。"
   }
 };
@@ -384,6 +393,7 @@ var els = {
   statusText: document.getElementById("statusText"),
   abortLoginWatchBtn: document.getElementById("abortLoginWatchBtn"),
   columnToggleBtn: document.getElementById("columnToggleBtn"),
+  profileCategoryControl: document.getElementById("profileCategoryControl"),
   sidePanel: document.getElementById("sidePanel"),
   sideTitle: document.getElementById("sideTitle"),
   sideControls: document.getElementById("sideControls"),
@@ -404,6 +414,12 @@ var els = {
   confirmTitle: document.getElementById("confirmTitle"),
   confirmMessage: document.getElementById("confirmMessage"),
   loginSourceControl: document.getElementById("loginSourceControl"),
+  loginBrowserOptions: document.getElementById("loginBrowserOptions"),
+  loginDefaultBrowser: document.getElementById("loginDefaultBrowser"),
+  loginInternalBrowser: document.getElementById("loginInternalBrowser"),
+  loginDefaultBrowserLabel: document.getElementById("loginDefaultBrowserLabel"),
+  loginInternalBrowserLabel: document.getElementById("loginInternalBrowserLabel"),
+  oauthAuthInput: document.getElementById("oauthAuthInput"),
   relayConfigInput: document.getElementById("relayConfigInput"),
   newProfileError: document.getElementById("newProfileError"),
   confirmInput: document.getElementById("confirmInput"),
@@ -1048,6 +1064,9 @@ function formatPlanWithExpiry(plan, expiresAt) {
 }
 
 function formatProfilePlan(profile) {
+  if (profile && profile.source === "oauth_import" && !profile.expiresAt) {
+    return formatPlan(profile.plan) + " (Exp. —)";
+  }
   if (profile && profile.source === "purchase") {
     if (profile.productId === "monthly_30d") return t("purchasedMonthly");
     if (profile.productId === "weekly_100_3d") return t("purchasedWeekly");
@@ -1231,9 +1250,18 @@ function showConfirmDialog(title, message, options) {
   });
 }
 
+function oauthImportAccessToken(raw) {
+  var input = String(raw || "").replace(/^\uFEFF/, "").trim();
+  var value;
+  try { value = JSON.parse(input); } catch (_) { value = input; }
+  var token = typeof value === "string" ? value : value &&
+    ((value.tokens && value.tokens.access_token) || value.access_token || value.accessToken);
+  return typeof token === "string" && (token.trim().startsWith("at-") || token.trim().split(".").length === 3) ? token.trim() : "";
+}
+
 function showNewProfileDialog() {
   return new Promise(function (resolve) {
-    var source = "internal";
+    var source = "oauth";
     confirmDialogOpen = true;
     els.confirmTitle.textContent = t("newProfileLoginTitle");
     els.confirmMessage.textContent = t("newProfileLoginMessage");
@@ -1241,33 +1269,57 @@ function showNewProfileDialog() {
     els.confirmChoice.hidden = true;
     els.loginSourceControl.hidden = false;
     els.loginSourceControl.setAttribute("aria-label", currentLanguage === "zh-cn" ? "授权来源" : "Authorization source");
+    els.loginDefaultBrowser.checked = false;
+    els.loginInternalBrowser.checked = true;
+    els.loginDefaultBrowserLabel.textContent = t("loginSourceBrowser");
+    els.loginInternalBrowserLabel.textContent = t("loginSourceInternal");
+    els.loginBrowserOptions.setAttribute("aria-label", currentLanguage === "zh-cn" ? "授权浏览器" : "OAuth browser");
+    els.oauthAuthInput.hidden = true;
+    els.oauthAuthInput.value = "";
+    els.oauthAuthInput.oncontextmenu = function (event) {
+      event.preventDefault();
+      event.stopPropagation();
+      els.oauthAuthInput.focus();
+      var invoke = getTauriInvoke();
+      if (invoke) invoke("show_auth_paste_menu", { chinese: currentLanguage === "zh-cn" }).catch(function () {
+        els.newProfileError.textContent = currentLanguage === "zh-cn" ? "请使用 ⌘V 或 Ctrl+V 粘贴" : "Use Cmd+V or Ctrl+V to paste.";
+        els.newProfileError.hidden = false;
+      });
+    };
     els.relayConfigInput.hidden = true;
     els.relayConfigInput.value = "";
     els.newProfileError.hidden = true;
+    els.oauthAuthInput.oninput = els.relayConfigInput.oninput = function () {
+      els.newProfileError.hidden = true;
+    };
     var buttons = els.loginSourceControl.querySelectorAll("[data-login-source]");
     function renderSource() {
+      els.confirmMessage.textContent = t(source === "relay" ? "newProfileLoginMessage" : source === "auth" ? "newOAuthConfigMessage" : "newOAuthProfileMessage");
       buttons.forEach(function (button) {
         var value = button.getAttribute("data-login-source");
-        button.textContent = t(value === "internal" ? "loginSourceInternal" : value === "browser" ? "loginSourceBrowser" : "loginSourceRelay");
+        button.textContent = t(value === "oauth" ? "loginSourceOAuth" : value === "auth" ? "loginSourceAuth" : "loginSourceRelay");
         button.classList.toggle("active", value === source);
         button.setAttribute("aria-selected", String(value === source));
         button.tabIndex = value === source ? 0 : -1;
       });
+      els.loginBrowserOptions.hidden = source !== "oauth";
+      els.oauthAuthInput.hidden = source !== "auth";
+      els.relayConfigInput.hidden = source !== "relay";
     }
     renderSource();
     els.loginSourceControl.onclick = function (event) {
       var button = event.target.closest("[data-login-source]");
       if (!button || button.getAttribute("data-login-source") === source) return;
       source = button.getAttribute("data-login-source");
-      els.relayConfigInput.hidden = source !== "relay";
       els.newProfileError.hidden = true;
       renderSource();
       if (source === "relay") els.relayConfigInput.focus();
+      if (source === "auth") els.oauthAuthInput.focus();
     };
     els.loginSourceControl.onkeydown = function (event) {
       if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
       event.preventDefault();
-      var index = ["internal", "browser", "relay"].indexOf(source);
+      var index = ["oauth", "auth", "relay"].indexOf(source);
       index = event.key === "Home" ? 0 : event.key === "End" ? 2 : (index + (event.key === "ArrowRight" ? 1 : 2)) % 3;
       buttons[index].click();
       buttons[index].focus();
@@ -1285,6 +1337,11 @@ function showNewProfileDialog() {
       els.loginSourceControl.onkeydown = null;
       els.relayConfigInput.hidden = true;
       els.relayConfigInput.value = "";
+      els.oauthAuthInput.hidden = true;
+      els.oauthAuthInput.value = "";
+      els.oauthAuthInput.oncontextmenu = null;
+      els.oauthAuthInput.oninput = els.relayConfigInput.oninput = null;
+      els.loginBrowserOptions.hidden = true;
       els.newProfileError.hidden = true;
       els.newProfileError.textContent = "";
       els.confirmOkBtn.onclick = null;
@@ -1294,6 +1351,17 @@ function showNewProfileDialog() {
       resolve(result);
     }
     els.confirmOkBtn.onclick = function () {
+      if (source === "auth") {
+        var authText = els.oauthAuthInput.value;
+        if (!oauthImportAccessToken(authText)) {
+          els.newProfileError.textContent = currentLanguage === "zh-cn" ? "请粘贴 access token 或包含它的 auth.json / JSON" : "Paste an access token or auth.json / JSON containing it.";
+          els.newProfileError.hidden = false;
+          els.oauthAuthInput.focus();
+          return;
+        }
+        cleanup({ confirmed: true, source: source, authText: authText });
+        return;
+      }
       if (source === "relay") {
         var raw = els.relayConfigInput.value;
         if (!raw.trim()) {
@@ -1305,7 +1373,7 @@ function showNewProfileDialog() {
         cleanup({ confirmed: true, source: source, configText: raw });
         return;
       }
-      cleanup({ confirmed: true, source: source });
+      cleanup({ confirmed: true, source: els.loginDefaultBrowser.checked ? "browser" : "internal" });
     };
     els.confirmCancelBtn.onclick = function () { cleanup({ confirmed: false }); };
     els.confirmLayer.onclick = function (event) { if (event.target === els.confirmLayer) cleanup({ confirmed: false }); };
@@ -1760,10 +1828,52 @@ function compactProfilesIcon(collapsed) {
   return '<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" data-lucide="app-window-mac-' + (collapsed ? 'plus' : 'minus') + '">' + paths + '</svg>';
 }
 
+function getProfileCategory(profile) {
+  return profile.source === "relay" ? "relay" : "oauth";
+}
+
+function getVisibleProfiles() {
+  var category = profiles.some(function (profile) { return getProfileCategory(profile) === profileCategory; })
+    ? profileCategory : profiles.length ? getProfileCategory(profiles[0]) : profileCategory;
+  return profiles.filter(function (profile) { return getProfileCategory(profile) === category; });
+}
+
+function selectProfileCategory(category) {
+  if (!["oauth", "relay"].includes(category) || category === profileCategory || dragState || confirmDialogOpen || profileNameEdit) return;
+  if (!profiles.some(function (profile) { return getProfileCategory(profile) === category; })) return;
+  if (sideOpen) closeSide();
+  forceSingleColumn = layoutMode === "single";
+  profileCategory = category;
+  els.profileList.scrollTop = 0;
+  renderProfiles();
+}
+
+function renderProfileCategoryControl() {
+  var control = els.profileCategoryControl;
+  control.hidden = !profiles.some(function (profile) { return getProfileCategory(profile) === "oauth"; }) ||
+    !profiles.some(function (profile) { return getProfileCategory(profile) === "relay"; });
+  els.appShell.classList.toggle("has-profile-categories", !control.hidden);
+  control.setAttribute("aria-label", currentLanguage === "zh-cn" ? "档案分类" : "Profile category");
+  control.querySelectorAll("[data-profile-category]").forEach(function (button) {
+    var category = button.getAttribute("data-profile-category");
+    var selected = category === profileCategory;
+    var label = category === "oauth" ? "OAuth" : currentLanguage === "zh-cn" ? "中转站" : "Trans";
+    var text = button.querySelector(".profile-category-label");
+    text.textContent = label;
+    text.hidden = layoutMode === "single";
+    button.classList.toggle("active", selected);
+    button.setAttribute("aria-selected", String(selected));
+    button.setAttribute("aria-label", label);
+    button.title = label;
+    button.tabIndex = selected ? 0 : -1;
+  });
+}
+
 function getProfileColumnCount() {
   if (adminUnlocked) return 2;
-  if (forceSingleColumn || profiles.length < 4) return 1;
-  return profiles.length > 6 ? 3 : 2;
+  var count = getVisibleProfiles().length;
+  if (forceSingleColumn || count < 4) return 1;
+  return count > 6 ? 3 : 2;
 }
 
 function applyProfileLayoutState() {
@@ -1775,8 +1885,11 @@ function applyProfileLayoutState() {
   compactButton.innerHTML = compactProfilesIcon(compactProfiles);
   compactButton.setAttribute("aria-pressed", String(compactProfiles));
   setElementTitle(compactButton, compactLabel);
-  var canToggleColumns = profiles.length >= 4;
-  if (!canToggleColumns || adminUnlocked) forceSingleColumn = false;
+  var visibleProfiles = getVisibleProfiles();
+  if (visibleProfiles.length) profileCategory = getProfileCategory(visibleProfiles[0]);
+  var canToggleColumns = visibleProfiles.length >= 4;
+  if (!canToggleColumns) forceSingleColumn = true;
+  if (adminUnlocked) forceSingleColumn = false;
   var columnCount = getProfileColumnCount();
   layoutMode = columnCount > 1 ? "double" : "single";
   els.appShell.classList.toggle("double-mode", layoutMode === "double");
@@ -1785,9 +1898,11 @@ function applyProfileLayoutState() {
   els.appShell.classList.toggle("force-single-column", forceSingleColumn);
   syncAdminWorkspaceState(false);
   els.columnToggleBtn.hidden = adminUnlocked || !canToggleColumns;
-  els.columnToggleBtn.classList.toggle("is-forced", forceSingleColumn);
+  els.columnToggleBtn.classList.toggle("is-forced", layoutMode === "single");
+  els.columnToggleBtn.setAttribute("aria-pressed", String(layoutMode === "single"));
   els.columnToggleBtn.title = forceSingleColumn ? t("restoreTwoColumns") : t("singleColumn");
   els.columnToggleBtn.setAttribute("aria-label", forceSingleColumn ? t("restoreTwoColumns") : t("singleColumn"));
+  renderProfileCategoryControl();
   syncTauriWindowSize(getLayoutWindowWidth());
   els.profileList.classList.toggle("single-column", layoutMode === "single");
   updateProfileHintVisibility();
@@ -1854,7 +1969,8 @@ function renderProfiles() {
   if (confirmDialogOpen) { deferredProfileUi = true; return; }
   els.profileList.innerHTML = "";
   applyProfileLayoutState();
-  if (profiles.length === 0) {
+  var visibleProfiles = getVisibleProfiles();
+  if (visibleProfiles.length === 0) {
     var emptyCard = document.createElement("button");
     emptyCard.className = "empty-profile-card";
     emptyCard.innerHTML = '<span class="empty-add-circle" aria-hidden="true"></span>';
@@ -1863,8 +1979,8 @@ function renderProfiles() {
     return;
   }
 
-  for (var i = 0; i < profiles.length; i += 1) {
-    var profile = profiles[i];
+  for (var i = 0; i < visibleProfiles.length; i += 1) {
+    var profile = visibleProfiles[i];
     var card = document.createElement("article");
     card.className = "profile-card";
     var weeklyOnly = isWeeklyOnlyProfile(profile);
@@ -1887,8 +2003,10 @@ function renderProfiles() {
     var fiveHourReset = resetParts[0] || "-";
     var weeklyReset = resetParts.length > 1 ? resetParts.slice(1).join(" | ") : "";
     var relay = profile.source === "relay";
-    var canStartFiveHour = !relay && !weeklyOnly && !profile.active && !fiveHourRequestRunning && !isMockMode;
-    var activationControl = profile.active ? '<span class="profile-badge">active</span>' :
+    var usageOnly = profile.source === "oauth_import";
+    var expired = usageOnly && profile.oauthTokenExpired;
+    var canStartFiveHour = !relay && !usageOnly && !weeklyOnly && !profile.active && !fiveHourRequestRunning && !isMockMode;
+    var activationControl = usageOnly ? '' : profile.active ? '<span class="profile-badge">active</span>' :
       '<button class="profile-switch-button" data-profile-switch="' + escapeHtml(profile.name) +
       '" title="' + escapeHtml(t("activate") + " · " + profile.name) + '" aria-label="' +
       escapeHtml(t("activate") + " · " + profile.name) + '"' +
@@ -1926,17 +2044,20 @@ function renderProfiles() {
       "</b></div>" +
       "</div>" +
       '<div class="usage-strip">' +
+      (expired ? '<div class="usage-row"><strong class="usage-value-primary warn" role="status">' +
+        (currentLanguage === "zh-cn" ? "Token 已过期，请重新导入" : "Token expired. Import a new token.") +
+        '</strong></div>' :
       '  <div class="usage-row"><span class="usage-row-label">' + escapeHtml(t(weeklyOnly ? "weeklyQuota" : "usageLeftCombined")) + '</span>' +
       '    <span class="usage-values">' +
       (monitoring ? '<i class="usage-activity-dot ' + usageActivityState((usageCache[profile.name] || {}).lastDecreaseAt, Date.now()) + '" title="' + usageActivityTime((usageCache[profile.name] || {}).lastDecreaseAt) + '" data-usage-activity="' + escapeHtml(profile.name) + '" role="img" aria-label="' + (currentLanguage === "zh-cn" ? '额度下降：绿点不足1分钟，黄点1至5分钟，蓝点5至10分钟，灰点已满10分钟或尚未检测到' : 'Quota decrease: green under 1 minute, yellow 1–5 minutes, blue 5–10 minutes, gray after 10 minutes or not yet detected') + '"></i>' : "") +
       '<strong class="usage-value-primary ' + usageTone + '">' + usageText + '</strong>' +
       (weeklyOnly ? "" : '      <span class="usage-value-separator">|</span><strong class="usage-value-weekly">' + weeklyUsageText + "</strong>") + "</span>" +
-      "  </div>" +
+      "  </div>") +
       '  <div class="usage-bar">' +
-      (hasWeeklyUsage && !weeklyOnly
+      (hasWeeklyUsage && !weeklyOnly && !expired
         ? '    <div class="usage-layer usage-layer-weekly"><div class="usage-fill usage-fill-weekly" style="width:' + weeklyUsageWidth + '%"></div></div>'
         : "") +
-      '    <div class="usage-layer usage-layer-primary"><div class="usage-fill ' + usageTone + '" style="width:' + usageWidth + '%"></div></div>' +
+      '    <div class="usage-layer usage-layer-primary"><div class="usage-fill ' + usageTone + '" style="width:' + (expired ? 0 : usageWidth) + '%"></div></div>' +
       "  </div>" +
       "</div>");
 
@@ -1988,7 +2109,7 @@ function renderProfiles() {
 }
 
 function canDragReorderProfiles() {
-  return profiles.length > 1 && !sideOpen && !profileSwitchRunning && !loginWatchTimer && !profileNameEdit && !deletingProfileName && !confirmDialogOpen;
+  return getVisibleProfiles().length > 1 && !sideOpen && !profileSwitchRunning && !loginWatchTimer && !profileNameEdit && !deletingProfileName && !confirmDialogOpen;
 }
 
 function beginProfileCardPointer(event) {
@@ -2150,17 +2271,25 @@ function moveProfilePlaceholder(beforeNode) {
   }
 }
 
+function reorderVisibleProfiles(names) {
+  var visible = getVisibleProfiles();
+  var byName = new Map(visible.map(function (profile) { return [profile.name, profile]; }));
+  if (names.length !== visible.length || new Set(names).size !== names.length || names.some(function (name) { return !byName.has(name); })) return;
+  var index = 0;
+  profiles = profiles.map(function (profile) {
+    return byName.has(profile.name) ? byName.get(names[index++]) : profile;
+  });
+}
+
 function finishProfileCardDrag(event) {
   if (!dragState || event.pointerId !== dragState.pointerId) return;
   var state = dragState;
-  var placeholderIndex = Array.from(els.profileList.children)
+  var names = Array.from(els.profileList.children)
     .filter(function (node) {
-      return node === state.placeholder || node.classList.contains("profile-card");
+      return node === state.placeholder || (node.classList.contains("profile-card") && node !== state.card);
     })
-    .indexOf(state.placeholder);
-  var moved = profiles.splice(state.originalIndex, 1)[0];
-  if (placeholderIndex > state.originalIndex) placeholderIndex -= 1;
-  profiles.splice(Math.max(0, placeholderIndex), 0, moved);
+    .map(function (node) { return (node === state.placeholder ? state.card : node).getAttribute("data-profile"); });
+  reorderVisibleProfiles(names);
   saveProfileOrder();
   cleanupProfileCardDrag();
   renderProfiles();
@@ -2362,22 +2491,12 @@ function initializeCloudBase() {
 }
 
 function applySnapshot(snapshot, statusText) {
+  var previousActive = profiles.find(function (profile) { return profile.active; });
   profiles = snapshot && Array.isArray(snapshot.profiles) ? snapshot.profiles : [];
+  var active = profiles.find(function (profile) { return profile.active; });
+  if (active && (!previousActive || previousActive.name !== active.name)) profileCategory = getProfileCategory(active);
   applySavedProfileOrder();
-  for (var p = 0; p < profiles.length; p += 1) {
-    var cachedUsage = usageCache[profiles[p].name];
-    if (profiles[p].source === "relay") {
-      profiles[p].primaryLeft = null;
-      profiles[p].secondaryLeft = null;
-      continue;
-    }
-    if (!cachedUsage || cachedUsage.relay) continue;
-    profiles[p].plan = cachedUsage.plan || profiles[p].plan;
-    profiles[p].primaryLeft = typeof cachedUsage.primaryLeft === "number" ? cachedUsage.primaryLeft : profiles[p].primaryLeft;
-    profiles[p].secondaryLeft = typeof cachedUsage.secondaryLeft === "number" ? cachedUsage.secondaryLeft : profiles[p].secondaryLeft;
-    profiles[p].expiresAt = profiles[p].expiresAt || cachedUsage.expiresAt || "";
-    profiles[p].reset = cachedUsage.reset || profiles[p].reset;
-  }
+  profiles.forEach(applyCachedUsage);
   var hasSelected = false;
   for (var i = 0; i < profiles.length; i += 1) {
     if (profiles[i].name === selectedName) hasSelected = true;
@@ -2400,12 +2519,39 @@ function applySnapshot(snapshot, statusText) {
   if (statusText) setStatus(statusText);
 }
 
+function applyCachedUsage(profile) {
+  if (profile.source === "relay") {
+    profile.primaryLeft = null;
+    profile.secondaryLeft = null;
+    return;
+  }
+  var cached = usageCache[profile.name];
+  if (!cached || cached.relay) return;
+  if (cached.oauthTokenExpired && profile.source !== "oauth_import") return;
+  profile.plan = cached.plan || profile.plan;
+  profile.expiresAt = profile.expiresAt || cached.expiresAt || "";
+  if (cached.oauthTokenExpired) {
+    // An older card snapshot may still contain the last successful reading.
+    profile.oauthTokenExpired = true;
+    profile.primaryLeft = null;
+    profile.secondaryLeft = null;
+    profile.reset = "-";
+    return;
+  }
+  if (typeof cached.primaryLeft === "number") profile.primaryLeft = cached.primaryLeft;
+  if (typeof cached.secondaryLeft === "number") profile.secondaryLeft = cached.secondaryLeft;
+  profile.reset = cached.reset || profile.reset;
+}
+
 function runBackendAction(commandName, args, busyText, doneText) {
   setStatus(busyText);
   return invokeBackend(commandName, args)
     .then(function (result) {
       if (result && Array.isArray(result.profiles)) {
         applySnapshot(result, doneText || "Done.");
+        if (result.addedProfile && getProfileByName(result.addedProfile)) {
+          refreshOneProfileUsage(result.addedProfile, { silent: true });
+        }
         if (commandName === "import_relay_profile" || commandName === "switch_profile") {
           var activated = getProfileByName(result.active);
           if (activated && activated.source === "relay" && activated.active) {
@@ -2453,6 +2599,7 @@ function applyProfileUsage(usage, options) {
     if (shouldRender) renderProfiles();
     return;
   }
+  delete profile.oauthTokenExpired;
   var previousUsage = usageCache[usage.profileName] || {};
   var validPrimary = typeof usage.primaryLeft === "number" && Number.isFinite(usage.primaryLeft);
   var monitoring = isProfileMonitored(usage.profileName);
@@ -2494,17 +2641,16 @@ function applyProfileUsage(usage, options) {
   if (sideMode === "config" && sideOpen) renderConfig();
 }
 
-function clearProfileUsage(profileName) {
-  if (!profileName) return;
-  delete usageCache[profileName];
+function markImportedTokenExpired(profile) {
+  // Replace the reading so a later snapshot cannot resurrect stale quota or activity.
+  usageCache[profile.name] = {
+    oauthTokenExpired: true,
+    plan: profile.plan,
+    expiresAt: profile.expiresAt
+  };
+  monitorBaselines.delete(profile.name);
+  applyCachedUsage(profile);
   saveUsageCache();
-  for (var i = 0; i < profiles.length; i += 1) {
-    if (profiles[i].name !== profileName) continue;
-    profiles[i].primaryLeft = null;
-    profiles[i].secondaryLeft = null;
-    profiles[i].reset = "-";
-    break;
-  }
   updateNativeTray();
   renderProfiles();
   saveProfileSnapshot();
@@ -2578,7 +2724,7 @@ function showFiveHourProgress(profileName, requestId) {
 function runFiveHourRequest(profileName, requestId, automatic) {
   if (fiveHourRequestRunning) return Promise.reject(new Error("A five-hour request is already running."));
   var profile = getProfileByName(profileName);
-  if (!profile || profile.source === "relay" || (profile.active && !automatic)) return Promise.reject(new Error("The selected profile is no longer available for this request."));
+  if (!profile || profile.source === "relay" || profile.source === "oauth_import" || (profile.active && !automatic)) return Promise.reject(new Error("The selected profile is no longer available for this request."));
   function logStage(stage) {
     invokeBackend("log_five_hour_event", { requestId: requestId, profileName: profileName, stage: stage })
       .catch(function (error) { console.warn("five-hour diagnostic log failed", requestId, error); });
@@ -2616,7 +2762,7 @@ function startFiveHourWindow(profileName) {
   }
   logStage("button_clicked");
   var profile = getProfileByName(profileName);
-  if (!profile || profile.active || fiveHourRequestRunning || manualFiveHourConfirmationPending || isMockMode) { logStage("blocked"); return; }
+  if (!profile || profile.source === "oauth_import" || profile.active || fiveHourRequestRunning || manualFiveHourConfirmationPending || isMockMode) { logStage("blocked"); return; }
   manualFiveHourConfirmationPending = true;
   return showConfirmDialog(t("startFiveHour"), t("startFiveHourConfirm").replace("{profile}", profileName))
     .then(function (confirmed) {
@@ -2641,7 +2787,7 @@ function initializeAutoFiveHour() {
       try { window.localStorage.setItem(autoFiveHourStateKey, JSON.stringify(state)); }
       catch (error) { console.warn("save auto five-hour state failed", error); }
     },
-    profiles: function () { return profiles.filter(function (p) { return p.source !== "relay"; }); },
+    profiles: function () { return profiles.filter(function (p) { return p.source !== "relay" && p.source !== "oauth_import"; }); },
     canRun: function () { return !profileSwitchRunning && !fiveHourRequestRunning && !usageRefreshRunning && usageRequests.size === 0 && !manualFiveHourConfirmationPending && !confirmDialogOpen && !loginWatchTimer; },
     run: function (profile) { return runFiveHourRequest(profile.name, crypto.randomUUID(), true); },
     log: function (stage, profile, details) {
@@ -2673,6 +2819,9 @@ function requestProfileUsage(profileName) {
       if (profile && profile.source === "relay") {
         profile.relayError = String(error);
         renderProfiles();
+      } else if (profile && profile.source === "oauth_import" && !profile.oauthTokenExpired &&
+          /access token (?:已过期|expired)/i.test(String(error))) {
+        markImportedTokenExpired(profile);
       }
       throw error;
     })
@@ -3444,6 +3593,11 @@ function switchProfile(name, fromTray) {
     setStatus("No profile selected.");
     return;
   }
+  var target = getProfileByName(name);
+  if (target && target.source === "oauth_import") {
+    setStatus(currentLanguage === "zh-cn" ? "此档案仅用于查询额度，不能切换。" : "This profile is for quota queries only and cannot be activated.");
+    return;
+  }
   if (!fromTray) {
     showConfirmDialog(
       t("activate") + " · " + name,
@@ -3518,10 +3672,11 @@ function startLoginWatch() {
           "Saving new login profile...",
           "New login profile saved."
         ).then(function (snapshot) {
-          var active = snapshot && snapshot.active ? snapshot.active : "profile";
-          selectedName = active;
-          showToast("Saved " + active);
-          refreshOneProfileUsage(active);
+          var added = snapshot && snapshot.addedProfile;
+          if (!added) return;
+          selectedName = added;
+          selectProfileCategory("oauth");
+          showToast("Saved " + added);
         }).catch(function () {
           if (runId === loginWatchRunId) {
             setLoginWatchAbortVisible(false);
@@ -3539,13 +3694,17 @@ function loginNewAccount() {
   if (profileSwitchRunning || loginWatchTimer) return;
   showNewProfileDialog().then(function (choice) {
     if (!choice.confirmed) return;
-    if (choice.source === "relay") {
+    if (choice.source === "relay" || choice.source === "auth") {
+      var relay = choice.source === "relay";
       profileSwitchRunning = true;
       return runBackendAction(
-        "import_relay_profile", { configText: choice.configText },
-        currentLanguage === "zh-cn" ? "正在保存并切换中转站档案…" : "Saving and activating relay profile...",
-        currentLanguage === "zh-cn" ? "中转站档案已启用" : "Relay profile activated."
-      ).then(function () { closeSide(); }).catch(function () {
+        relay ? "import_relay_profile" : "import_oauth_profile", relay ? { configText: choice.configText } : { authText: choice.authText },
+        currentLanguage === "zh-cn" ? (relay ? "正在保存并切换中转站档案…" : "正在添加 OAuth 档案…") : (relay ? "Saving and activating relay profile..." : "Adding OAuth profile..."),
+        currentLanguage === "zh-cn" ? (relay ? "中转站档案已启用" : "额度查询卡片已添加") : (relay ? "Relay profile activated." : "Quota-only card added.")
+      ).then(function () {
+        closeSide();
+        selectProfileCategory(relay ? "relay" : "oauth");
+      }).catch(function () {
         // A saved profile remains available for retry if desktop startup fails.
         return invokeBackend("list_profiles", {}).then(function (snapshot) { applySnapshot(snapshot); }).catch(function () {});
       }).finally(function () { profileSwitchRunning = false; });
@@ -3630,11 +3789,23 @@ document.getElementById("moreBtn").onclick = function () {
   renderMore();
 };
 els.columnToggleBtn.onclick = function () {
-  if (profiles.length < 4) return;
+  if (getVisibleProfiles().length < 4) return;
   if (sideOpen) closeSide();
   forceSingleColumn = !forceSingleColumn;
   applyProfileLayoutState();
   setStatus(forceSingleColumn ? "Single-column layout enabled." : "Multi-column layout restored.");
+};
+
+els.profileCategoryControl.onclick = function (event) {
+  var button = event.target.closest("[data-profile-category]");
+  if (button) selectProfileCategory(button.getAttribute("data-profile-category"));
+};
+els.profileCategoryControl.onkeydown = function (event) {
+  if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+  event.preventDefault();
+  var category = event.key === "Home" ? "oauth" : event.key === "End" ? "relay" : profileCategory === "oauth" ? "relay" : "oauth";
+  selectProfileCategory(category);
+  els.profileCategoryControl.querySelector('[data-profile-category="' + profileCategory + '"]').focus();
 };
 
 document.getElementById("minimizeWindowBtn").onclick = function () {

@@ -12,10 +12,11 @@ Codex Switch stores separate local copies of your `.codex/auth.json` and `.codex
 
 - Save the current Codex login files as a named profile
 - Switch to a selected profile by restoring its local `auth.json` and `config.toml`
-- Login-new-profile flow that clears the current local login files, opens ChatGPT/Codex, waits for login files to become stable, then saves the new profile automatically
+- Browser OAuth adds a profile that can be activated separately. OAuth config imports auth.json, access-token JSON, or a raw access token as a quota-only card with refresh and monitoring; these cards cannot switch accounts or start a five-hour window
 - Delete profiles by moving them to local trash instead of permanently deleting them
 - View raw `auth.json` and `config.toml` contents
 - Refresh usage information for saved profiles
+- Filter OAuth and relay profiles beside Refresh when both types exist. Single-column mode shows Lucide user-key/warehouse icons; multiple columns add OAuth/Trans labels after the icons. Multi-column mode can be enabled manually with at least 4 cards: two columns for 4–6 and three for 7 or more, scrolling vertically above 9. Category switches retain single-column mode; switching from multiple columns to a group below 4 cards downgrades to one column until manually expanded again. Dragging within a group preserves the other group's order.
 - Start ChatGPT/Codex through Windows StartApps / AppsFolder discovery
 - Hard kill ChatGPT/Codex process groups before switching
 - Tray icon with profile switching and show/hide support
